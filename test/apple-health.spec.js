@@ -176,13 +176,13 @@ describe("appleHealthSamplesFromRows_", () => {
 });
 
 describe("buildAppleHealthSamples_", () => {
+  // Withings rows live in body_composition now, next to the TANITA
+  // rows; there is no separate Withings source anymore.
   const data = {
     body_composition: [
       { date: "2026-10-17", weight_kg: 91.5, measured_at: "2026-10-17T14:00:00+09:00" },
       { date: "2026-11-21", weight_kg: 88.9, measured_at: "2026-11-21T13:44:00+09:00" },
-    ],
-    withings_measurements: [
-      { measured_at: "2026-12-06T20:56:00+09:00", weight_kg: 89.8, bmi: 31.4 },
+      { date: "2026-12-06", weight_kg: 89.8, bmi: 31.4, measured_at: "2026-12-06T20:56:00+09:00" },
     ],
   };
 
@@ -194,6 +194,8 @@ describe("buildAppleHealthSamples_", () => {
       "2026-12-06T20:56:00+09:00",
       "2026-12-06T20:56:00+09:00",
     ]);
+    // A sent mark recorded under the old withings_measurements
+    // prefix still suppresses the same sample under its new id.
     const filtered = buildAppleHealthSamples_(
       data,
       ["withings_measurements:2026-12-06T20:56:00+09:00:weight"],
@@ -201,11 +203,11 @@ describe("buildAppleHealthSamples_", () => {
     );
     expect(filtered.map((s) => s.id)).toEqual([
       "body_composition:2026-11-21T13:44:00+09:00:weight",
-      "withings_measurements:2026-12-06T20:56:00+09:00:bmi",
+      "body_composition:2026-12-06T20:56:00+09:00:bmi",
     ]);
   });
 
-  it("tolerates a missing withings sheet and caps at 200", () => {
+  it("tolerates missing data and caps at 200", () => {
     expect(buildAppleHealthSamples_({ body_composition: [] }, [], "")).toEqual([]);
     const many = {
       body_composition: Array.from({ length: 250 }, (_, i) => ({
@@ -217,7 +219,7 @@ describe("buildAppleHealthSamples_", () => {
     expect(buildAppleHealthSamples_(many, [], "").length).toBe(200);
   });
 
-  it("finds the latest datetime across sources", () => {
+  it("finds the latest datetime", () => {
     expect(appleHealthLatestDatetime_(data)).toBe("2026-12-06T20:56:00+09:00");
     expect(appleHealthLatestDatetime_({})).toBe("");
   });
@@ -240,7 +242,6 @@ describe("doGet/doPost action=apple_health", () => {
     delete scriptProperties.APPLE_HEALTH_TOKEN;
     delete scriptProperties.APPLE_HEALTH_SINCE;
     sheets.set("body_composition", makeSheet(bodyRows.map((row) => [...row])));
-    // No withings_measurements sheet: must be ignored.
   });
 
   it("fails closed without the token property or with a wrong token", () => {

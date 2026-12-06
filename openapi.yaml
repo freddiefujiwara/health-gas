@@ -46,7 +46,6 @@ paths:
               - home_segments
               - work_segments
               - cpap_reports
-              - withings_measurements
           description: Name of a single sheet to return.
         - in: query
           name: callback
@@ -69,7 +68,8 @@ paths:
       summary: Record Withings measurements
       description: |
         Upserts Withings Body Comp measurements into the
-        withings_measurements sheet, keyed by the measured_at instant.
+        body_composition sheet (alongside the clinic TANITA rows),
+        keyed by the measured_at instant plus the Withings source.
         Existing rows are merged: non-null incoming values overwrite,
         null/missing keeps the stored value. Authentication is the
         WITHINGS_INGEST_TOKEN script property and fails closed while it

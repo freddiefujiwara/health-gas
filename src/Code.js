@@ -27,7 +27,6 @@ const SHEET_NAMES = [
   "home_hours",
   "home_segments",
   "work_segments",
-  "withings_measurements",
 ];
 
 const getSpreadsheet = () =>
@@ -1427,9 +1426,10 @@ const serveWeeklyRss_ = params => {
 
 // --- Withings measurements ingest (doPost) ---------------------------
 // The home server scrapes Withings Body Comp measurements once a day
-// and POSTs them here; health-gas records them in its own
-// withings_measurements sheet (the GAS data-ownership rule: only
-// health-gas writes the health spreadsheet). The request is JSON:
+// and POSTs them here; health-gas records them in the shared
+// body_composition sheet alongside the clinic TANITA rows (the GAS
+// data-ownership rule: only health-gas writes the health
+// spreadsheet). There is no Withings-only sheet. The request is JSON:
 //   { action: 'withings_measurements', token: '...',
 //     measurements: [{ measured_at: '2026-12-06T20:56:00+09:00',
 //       weight_kg: 89.8, bmi: 31.4, body_fat_percent: null, ...,
@@ -1439,8 +1439,14 @@ const serveWeeklyRss_ = params => {
 // request is refused (the same scheme as the weekly RSS token). The
 // token is never echoed into a response or a log.
 //
-// Rows are keyed by the measured_at instant, so reposting the same
-// measurement is idempotent. An existing row is merged, not replaced:
+// Rows are keyed by the measured_at instant plus the Withings
+// source, so reposting the same measurement is idempotent and a
+// TANITA row at the same instant is never overwritten. Columns that
+// body_composition does not have yet (heart rate, vascular age,
+// pulse wave velocity, nerve health score, bone mass, notes,
+// updated_at) are appended to the header row on first use; existing
+// columns and rows are left as they are. An existing row is merged,
+// not replaced:
 // a non-null incoming value overwrites, while null/missing keeps the
 // stored value, so body-composition fields that arrive later fill in
 // without a weight-only repost erasing them. measured_at and
@@ -1448,27 +1454,56 @@ const serveWeeklyRss_ = params => {
 // writing), never as Date cells; numeric fields are stored as real
 // numbers, with null/missing as empty cells.
 
-const WITHINGS_SHEET_NAME = 'withings_measurements';
+// The action name is part of the request format the home server
+// already sends, so it stays as it is even though the sheet is gone.
+const WITHINGS_ACTION = 'withings_measurements';
+const WITHINGS_TARGET_SHEET_NAME = 'body_composition';
 const WITHINGS_TOKEN_PROPERTY = 'WITHINGS_INGEST_TOKEN';
 const WITHINGS_DEFAULT_SOURCE = 'Withings Body Comp';
-const WITHINGS_HEADERS = [
-  'measured_at',
+const WITHINGS_MEASUREMENT_TYPE = 'Withings Body Comp';
+// The body_composition header as it exists for the TANITA rows. A
+// sheet missing any of these is not the sheet this endpoint expects
+// and is left untouched (409), like the old header check.
+const BODY_COMPOSITION_HEADERS = [
+  'date',
+  'date_precision',
+  'measurement_type',
   'weight_kg',
   'bmi',
   'body_fat_percent',
   'fat_mass_kg',
-  'visceral_fat_level',
+  'muscle_mass_kg',
   'lean_mass_kg',
   'body_water_kg',
-  'bone_mass_kg',
-  'muscle_mass_kg',
+  'protein_mass_kg',
+  'estimated_bone_mass_kg',
+  'basal_metabolic_rate_kcal',
+  'visceral_fat_level',
+  'smi',
+  'leg_muscle_score',
+  'height_cm',
+  'registered_height_cm',
+  'waist_cm',
+  'clothing_weight_kg',
+  'measured_at',
+  'source',
+  'athlete_index',
+  'appendicular_skeletal_muscle_mass_kg',
+  'asm_bw_ratio',
+  'mm_h2',
+];
+// Withings-only fields body_composition has no column for yet. They
+// are appended to the header row in this order when missing.
+// bone_mass_kg is deliberately its own column: it is not the TANITA
+// estimated_bone_mass_kg.
+const WITHINGS_EXTRA_HEADERS = [
   'heart_rate_bpm',
   'vascular_age_years',
   'pulse_wave_velocity_m_s',
   'nerve_health_score',
-  'source',
-  'updated_at',
+  'bone_mass_kg',
   'notes',
+  'updated_at',
 ];
 // Numeric fields in header order, with the plausible range for each.
 // The minimum is exclusive unless minInclusive is set; a value outside
@@ -1492,11 +1527,19 @@ const WITHINGS_MAX_BATCH = 100;
 const WITHINGS_MAX_BODY_CHARS = 262144;
 const WITHINGS_MAX_SOURCE_CHARS = 100;
 const WITHINGS_MAX_NOTES_CHARS = 500;
-// 1-based columns stored as plain text: measured_at, source,
-// updated_at, notes. Formatting them '@' before setValues keeps ISO
-// strings from becoming Date cells and keeps a leading '=' in
-// source/notes from becoming a formula.
-const WITHINGS_TEXT_COLUMNS_ = [1, 15, 16, 17];
+// Columns stored as plain text. Formatting them '@' before
+// setValues keeps ISO strings from becoming Date cells, keeps the
+// date key a string, and keeps a leading '=' in source/notes from
+// becoming a formula.
+const WITHINGS_TEXT_FIELDS_ = [
+  'date',
+  'date_precision',
+  'measurement_type',
+  'measured_at',
+  'source',
+  'updated_at',
+  'notes',
+];
 
 const withingsError_ = (status, message) => {
   const error = new Error(message);
@@ -1641,15 +1684,18 @@ const normalizeWithingsBatch_ = (measurements, nowMs) => {
   return [...byMs.values()];
 };
 
-// Returns the sheet and its current values, creating the sheet (or
-// initializing an empty one) with the header row when needed. A sheet
-// whose header differs from the expected one is left untouched and
-// reported as an error instead of being overwritten.
-const ensureWithingsSheet_ = () => {
+// Returns the body_composition sheet, its current values and the
+// header row, creating the sheet (or initializing an empty one) with
+// the full header when needed. Missing Withings-only columns are
+// appended to the header row; existing columns keep their order and
+// existing rows are not touched. A sheet whose header lacks any of
+// the expected body_composition columns (or repeats one) is left
+// untouched and reported as an error instead of being overwritten.
+const ensureBodyCompositionSheet_ = () => {
   const spreadsheet = getSpreadsheet();
-  let sheet = spreadsheet.getSheetByName(WITHINGS_SHEET_NAME);
+  let sheet = spreadsheet.getSheetByName(WITHINGS_TARGET_SHEET_NAME);
   if (!sheet) {
-    sheet = spreadsheet.insertSheet(WITHINGS_SHEET_NAME);
+    sheet = spreadsheet.insertSheet(WITHINGS_TARGET_SHEET_NAME);
   }
   const values = sheet.getDataRange().getValues();
   const isEmpty =
@@ -1658,22 +1704,38 @@ const ensureWithingsSheet_ = () => {
       row => !Array.isArray(row) || row.every(cell => cell === '' || cell === null || cell === undefined)
     );
   if (isEmpty) {
-    WITHINGS_TEXT_COLUMNS_.forEach(col =>
-      sheet.getRange(1, col, 1, 1).setNumberFormat('@')
+    const header = [...BODY_COMPOSITION_HEADERS, ...WITHINGS_EXTRA_HEADERS];
+    WITHINGS_TEXT_FIELDS_.forEach(name =>
+      sheet.getRange(1, header.indexOf(name) + 1, 1, 1).setNumberFormat('@')
     );
-    sheet.getRange(1, 1, 1, WITHINGS_HEADERS.length).setValues([WITHINGS_HEADERS]);
-    return { sheet, values: [WITHINGS_HEADERS] };
+    sheet.getRange(1, 1, 1, header.length).setValues([header]);
+    return { sheet, values: [header], header };
   }
-  const header = values[0] || [];
-  const headerMatches =
-    WITHINGS_HEADERS.every((name, index) => header[index] === name) &&
-    header
-      .slice(WITHINGS_HEADERS.length)
-      .every(cell => cell === '' || cell === null || cell === undefined);
-  if (!headerMatches) {
-    throw withingsError_(409, 'withings_measurements header mismatch');
+  const rawHeader = Array.isArray(values[0]) ? values[0] : [];
+  let headerLength = rawHeader.length;
+  while (
+    headerLength > 0 &&
+    (rawHeader[headerLength - 1] === '' ||
+      rawHeader[headerLength - 1] === null ||
+      rawHeader[headerLength - 1] === undefined)
+  ) {
+    headerLength -= 1;
   }
-  return { sheet, values };
+  const header = rawHeader.slice(0, headerLength);
+  const headerOk =
+    header.every(name => typeof name === 'string' && name !== '') &&
+    new Set(header).size === header.length &&
+    BODY_COMPOSITION_HEADERS.every(name => header.includes(name));
+  if (!headerOk) {
+    throw withingsError_(409, 'body_composition header mismatch');
+  }
+  const missing = WITHINGS_EXTRA_HEADERS.filter(name => !header.includes(name));
+  if (missing.length > 0) {
+    sheet.getRange(1, header.length + 1, 1, missing.length).setValues([missing]);
+    header.push(...missing);
+    values[0] = header;
+  }
+  return { sheet, values, header };
 };
 
 const withingsRowMeasuredMs_ = cell => {
@@ -1684,45 +1746,69 @@ const withingsRowMeasuredMs_ = cell => {
   return parsed ? parsed.ms : NaN;
 };
 
-// Builds the sheet row for one measurement, merging into the existing
-// row when there is one (see the section comment for the merge rule).
-const buildWithingsRow_ = (measurement, existingRow, updatedAtIso) => {
-  const row = WITHINGS_HEADERS.map((unused, index) => {
+// A row this endpoint owns: identified by measurement_type or by a
+// Withings source, so a TANITA row at the same instant is never
+// merged into.
+const isWithingsRow_ = (row, header) => {
+  const type = row[header.indexOf('measurement_type')];
+  const source = row[header.indexOf('source')];
+  return (
+    type === WITHINGS_MEASUREMENT_TYPE ||
+    (typeof source === 'string' && source.startsWith('Withings'))
+  );
+};
+
+// Builds the body_composition row for one measurement, merging into
+// the existing row when there is one (see the section comment for
+// the merge rule). Columns are addressed by header name, so the
+// existing column order is preserved whatever it is.
+const buildWithingsRow_ = (measurement, existingRow, updatedAtIso, header) => {
+  const row = header.map((unused, index) => {
     const cell = existingRow ? existingRow[index] : '';
     return cell === null || cell === undefined ? '' : cell;
   });
+  const set = (name, value) => {
+    row[header.indexOf(name)] = value;
+  };
+  // The JST calendar date containing the instant.
+  set('date', new Date(measurement.measuredMs + 9 * 60 * 60 * 1000).toISOString().slice(0, 10));
+  set('date_precision', '日まで確定');
+  set('measurement_type', WITHINGS_MEASUREMENT_TYPE);
   // Keep the stored measured_at representation (usually +09:00) when
   // the same instant is reposted in another offset; a Date cell or a
   // blank is replaced by the incoming ISO string.
-  if (typeof row[0] !== 'string' || row[0] === '') {
-    row[0] = measurement.measuredAt;
+  const measuredAtIndex = header.indexOf('measured_at');
+  if (typeof row[measuredAtIndex] !== 'string' || row[measuredAtIndex] === '') {
+    row[measuredAtIndex] = measurement.measuredAt;
   }
-  WITHINGS_NUMERIC_FIELDS_.forEach((field, index) => {
+  WITHINGS_NUMERIC_FIELDS_.forEach(field => {
     if (measurement.values[field.name] !== null) {
-      row[1 + index] = measurement.values[field.name];
+      set(field.name, measurement.values[field.name]);
     }
   });
+  const sourceIndex = header.indexOf('source');
   if (measurement.source) {
-    row[14] = measurement.source;
-  } else if (row[14] === '') {
-    row[14] = WITHINGS_DEFAULT_SOURCE;
+    row[sourceIndex] = measurement.source;
+  } else if (row[sourceIndex] === '') {
+    row[sourceIndex] = WITHINGS_DEFAULT_SOURCE;
   }
-  row[15] = updatedAtIso;
+  set('updated_at', updatedAtIso);
   if (measurement.notes) {
-    row[16] = measurement.notes;
+    set('notes', measurement.notes);
   }
   return row;
 };
 
 const ingestWithingsMeasurements_ = measurements => {
   const updatedAtIso = new Date().toISOString();
-  const { sheet, values } = ensureWithingsSheet_();
+  const { sheet, values, header } = ensureBodyCompositionSheet_();
+  const measuredAtIndex = header.indexOf('measured_at');
   const rowIndexByMs = new Map();
   values.forEach((row, index) => {
-    if (index === 0) {
+    if (index === 0 || !Array.isArray(row) || !isWithingsRow_(row, header)) {
       return;
     }
-    const ms = withingsRowMeasuredMs_(row && row[0]);
+    const ms = withingsRowMeasuredMs_(row[measuredAtIndex]);
     if (Number.isFinite(ms) && !rowIndexByMs.has(ms)) {
       rowIndexByMs.set(ms, index);
     }
@@ -1732,32 +1818,29 @@ const ingestWithingsMeasurements_ = measurements => {
   measurements.forEach(measurement => {
     const rowIndex = rowIndexByMs.get(measurement.measuredMs);
     if (rowIndex === undefined) {
-      inserts.push(buildWithingsRow_(measurement, null, updatedAtIso));
+      inserts.push(buildWithingsRow_(measurement, null, updatedAtIso, header));
     } else {
       updates.push({
         rowNumber: rowIndex + 1,
-        row: buildWithingsRow_(measurement, values[rowIndex], updatedAtIso),
+        row: buildWithingsRow_(measurement, values[rowIndex], updatedAtIso, header),
       });
     }
   });
   const insertStartRow = values.length + 1;
-  WITHINGS_TEXT_COLUMNS_.forEach(col => {
-    updates.forEach(update =>
-      sheet.getRange(update.rowNumber, col, 1, 1).setNumberFormat('@')
-    );
+  WITHINGS_TEXT_FIELDS_.forEach(name => {
+    const col = header.indexOf(name) + 1;
+    updates.forEach(update => sheet.getRange(update.rowNumber, col, 1, 1).setNumberFormat('@'));
     if (inserts.length > 0) {
       sheet.getRange(insertStartRow, col, inserts.length, 1).setNumberFormat('@');
     }
   });
   updates.forEach(update =>
-    sheet.getRange(update.rowNumber, 1, 1, WITHINGS_HEADERS.length).setValues([update.row])
+    sheet.getRange(update.rowNumber, 1, 1, header.length).setValues([update.row])
   );
   if (inserts.length > 0) {
-    sheet
-      .getRange(insertStartRow, 1, inserts.length, WITHINGS_HEADERS.length)
-      .setValues(inserts);
+    sheet.getRange(insertStartRow, 1, inserts.length, header.length).setValues(inserts);
   }
-  invalidateCachedJson_(`sheetcache:${WITHINGS_SHEET_NAME}`);
+  invalidateCachedJson_(`sheetcache:${WITHINGS_TARGET_SHEET_NAME}`);
   invalidateCachedJson_(PAYLOAD_CACHE_KEY);
   return { inserted: inserts.length, updated: updates.length };
 };
@@ -1778,7 +1861,7 @@ const handleWithingsPost_ = e => {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       throw withingsError_(400, 'invalid request body');
     }
-    if (payload.action !== WITHINGS_SHEET_NAME) {
+    if (payload.action !== WITHINGS_ACTION) {
       throw withingsError_(400, 'unknown action');
     }
     const expected = getScriptProperty_(WITHINGS_TOKEN_PROPERTY);
@@ -1810,7 +1893,7 @@ const handleWithingsPost_ = e => {
     }
     return createJsonOutput({
       ok: true,
-      action: WITHINGS_SHEET_NAME,
+      action: WITHINGS_ACTION,
       received: payload.measurements.length,
       inserted: result.inserted,
       updated: result.updated,
@@ -1948,19 +2031,20 @@ const appleHealthSort_ = samples =>
     return diff !== 0 ? diff : a.id < b.id ? -1 : 1;
   });
 
-// Pure assembly: both sources, since-filtered, sent-filtered,
-// datetime ascending, capped. withings_measurements may not exist
-// yet; a missing sheet arrives as null/undefined and is ignored.
+// Pure assembly: since-filtered, sent-filtered, datetime
+// ascending, capped. Withings measurements live in body_composition
+// now, so that is the only source. Sent ids recorded under the old
+// withings_measurements prefix still count as sent for the same
+// datetime and type, so nothing is served twice after the move.
 export const buildAppleHealthSamples_ = (data, sentIds, sinceIso) => {
   const sent = new Set(sentIds || []);
+  (sentIds || []).forEach(id => {
+    if (typeof id === 'string' && id.startsWith('withings_measurements:')) {
+      sent.add('body_composition:' + id.slice('withings_measurements:'.length));
+    }
+  });
   const sinceMs = sinceIso ? Date.parse(sinceIso) : NaN;
-  const all = [
-    ...appleHealthSamplesFromRows_(data && data.body_composition, 'body_composition'),
-    ...appleHealthSamplesFromRows_(
-      data && data.withings_measurements,
-      'withings_measurements'
-    ),
-  ];
+  const all = appleHealthSamplesFromRows_(data && data.body_composition, 'body_composition');
   return appleHealthSort_(
     all.filter(
       sample =>
@@ -1971,13 +2055,7 @@ export const buildAppleHealthSamples_ = (data, sentIds, sinceIso) => {
 };
 
 export const appleHealthLatestDatetime_ = data => {
-  const all = [
-    ...appleHealthSamplesFromRows_(data && data.body_composition, 'body_composition'),
-    ...appleHealthSamplesFromRows_(
-      data && data.withings_measurements,
-      'withings_measurements'
-    ),
-  ];
+  const all = appleHealthSamplesFromRows_(data && data.body_composition, 'body_composition');
   let latest = '';
   all.forEach(sample => {
     if (!latest || Date.parse(sample.datetime) > Date.parse(latest)) {
@@ -2048,7 +2126,6 @@ const serveAppleHealthGet_ = params => {
   try {
     const data = {
       body_composition: readSheetObjects_('body_composition') || [],
-      withings_measurements: readSheetObjects_('withings_measurements') || [],
     };
     let since = getScriptProperty_(APPLE_HEALTH_SINCE_PROPERTY);
     if (!since) {
@@ -2607,7 +2684,8 @@ const NORMALIZE_NUMERIC_COLUMNS_ = {
     'basal_metabolic_rate_kcal', 'visceral_fat_level', 'smi', 'leg_muscle_score',
     'height_cm', 'registered_height_cm', 'waist_cm', 'clothing_weight_kg',
     'athlete_index', 'appendicular_skeletal_muscle_mass_kg', 'asm_bw_ratio',
-    'mm_h2', 'mm_bw_ratio',
+    'mm_h2', 'mm_bw_ratio', 'heart_rate_bpm', 'vascular_age_years',
+    'pulse_wave_velocity_m_s', 'nerve_health_score', 'bone_mass_kg',
   ],
   body_segments: ['muscle_mass_kg', 'fat_percent', 'fat_mass_kg'],
   daily_nutrition: [
@@ -2629,12 +2707,6 @@ const NORMALIZE_NUMERIC_COLUMNS_ = {
     'snore_index', 'fl_index', 'rera_index', 'csr_min_per_day',
     'leak_median_l_min', 'leak_95th_l_min', 'pressure_median_cmh2o',
     'pressure_95th_cmh2o', 'pressure_max_cmh2o',
-  ],
-  withings_measurements: [
-    'weight_kg', 'bmi', 'body_fat_percent', 'fat_mass_kg', 'visceral_fat_level',
-    'lean_mass_kg', 'body_water_kg', 'bone_mass_kg', 'muscle_mass_kg',
-    'heart_rate_bpm', 'vascular_age_years', 'pulse_wave_velocity_m_s',
-    'nerve_health_score',
   ],
   work_hours: ['net_work_minutes', 'pair_count'],
   home_segments: ['start_minute', 'end_minute', 'minutes'],
