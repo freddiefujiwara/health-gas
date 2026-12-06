@@ -641,6 +641,10 @@ export function doGet(e) {
     return serveWeeklyRss_(params);
   }
 
+  if (params.action === 'apple_health') {
+    return serveAppleHealthGet_(params);
+  }
+
   let shareSession = null;
   try {
     if (params.action === 'exchange_session') {
@@ -1758,7 +1762,7 @@ const ingestWithingsMeasurements_ = measurements => {
   return { inserted: inserts.length, updated: updates.length };
 };
 
-export function doPost(e) {
+const handleWithingsPost_ = e => {
   try {
     const contents =
       e && e.postData && typeof e.postData.contents === 'string' ? e.postData.contents : '';
@@ -1817,6 +1821,269 @@ export function doPost(e) {
     }
     return createJsonOutput({ ok: false, status: 500, error: 'internal error' });
   }
+};
+
+const handleAppleHealthPost_ = e => {
+  const params = (e && e.parameter) || {};
+  if (!appleHealthAuthorized_(params)) {
+    return createJsonOutput({ ok: false, status: 401, error: 'unauthorized' });
+  }
+  try {
+    const bodyText = (e && e.postData && e.postData.contents) || '';
+    markAppleHealthSent_(parseAppleHealthMarkIds_(bodyText));
+    return createJsonOutput({ ok: true });
+  } catch (err) {
+    return createJsonOutput({
+      ok: false,
+      status: 502,
+      error: 'mark failed: ' + (err && err.message ? err.message : String(err)),
+    });
+  }
+};
+
+// --- Apple Health import (action=apple_health) ------------------------
+// Apple Health (HealthKit) has no server API, so an iOS Shortcut pulls
+// unsent measurements from here and logs them on the phone:
+//   GET  /exec?action=apple_health&token=...  -> {"samples":[...]}
+//   POST /exec?action=apple_health&token=...  body {"ids":[...]}
+//        -> {"ok":true}  (marks those samples as sent)
+// The Shortcut logs one sample, then immediately POSTs that one id, so
+// a mid-run stop can duplicate at most the last sample. Marking is
+// idempotent and unknown ids are ignored. GET never marks anything.
+// Token-gated by the APPLE_HEALTH_TOKEN script property, failing
+// closed while unset. Apps Script cannot set an HTTP status code, so
+// refusals carry the status in the JSON body, like weekly_rss.
+// Sent ids live in the apple_health_sent sheet (never exposed via
+// SHEET_NAMES). The initial scope is the latest measurement set plus
+// everything after it: on the first GET, APPLE_HEALTH_SINCE is set to
+// the latest sample datetime and only samples at or after it are
+// served. Editing that property to an earlier ISO datetime backfills
+// history; deleting it re-baselines to the then-latest measurement
+// (sent marks are kept either way).
+
+const APPLE_HEALTH_TOKEN_PROPERTY = 'APPLE_HEALTH_TOKEN';
+const APPLE_HEALTH_SINCE_PROPERTY = 'APPLE_HEALTH_SINCE';
+const APPLE_HEALTH_SENT_SHEET_NAME = 'apple_health_sent';
+const APPLE_HEALTH_SENT_HEADERS = ['id', 'marked_at'];
+const APPLE_HEALTH_LIMIT = 200;
+// Only the four agreed types are ever served; an unknown type would
+// stall the Shortcut. Values are range-checked here because a bad
+// sample would stop the Shortcut at the same place on every run.
+// bodyFatPercentage is a percent (24.5), never a ratio (0.245).
+const APPLE_HEALTH_FIELDS_ = [
+  { type: 'weight', column: 'weight_kg', unit: 'kg', min: 10, max: 500 },
+  { type: 'bodyFatPercentage', column: 'body_fat_percent', unit: '%', min: 1, max: 75 },
+  { type: 'leanBodyMass', column: 'lean_mass_kg', unit: 'kg', min: 10, max: 200 },
+  { type: 'bmi', column: 'bmi', unit: 'count', min: 10, max: 80 },
+];
+
+// Measurement datetime as ISO8601 with timezone. measured_at /
+// datetime cells already carry one; a bare date means midnight JST.
+// Month-only dates ("2018-09") and anything unparseable yield null.
+export const appleHealthDatetime_ = row => {
+  const candidates = [row && row.measured_at, row && row.datetime, row && row.date];
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string') {
+      continue;
+    }
+    const text = candidate.trim();
+    const datePart = text.slice(0, 10);
+    if (!isRealDateKey_(datePart)) {
+      continue;
+    }
+    if (text.length === 10) {
+      return datePart + 'T00:00:00+09:00';
+    }
+    const match = text.match(
+      /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?(Z|[+-]\d{2}:\d{2})?$/
+    );
+    if (!match) {
+      continue;
+    }
+    const normalized =
+      match[1] + 'T' + match[2] + ':' + match[3] + ':' + (match[4] || '00') +
+      (match[5] || '+09:00');
+    if (Number.isFinite(Date.parse(normalized))) {
+      return normalized;
+    }
+  }
+  return null;
+};
+
+// Pure row -> samples conversion for one source sheet. The id is
+// stable across requests until marked: source + datetime + type.
+export const appleHealthSamplesFromRows_ = (rows, source) => {
+  if (!Array.isArray(rows)) {
+    return [];
+  }
+  const samples = [];
+  rows.forEach(row => {
+    if (!row || typeof row !== 'object') {
+      return;
+    }
+    const datetime = appleHealthDatetime_(row);
+    if (!datetime) {
+      return;
+    }
+    APPLE_HEALTH_FIELDS_.forEach(field => {
+      const value = weeklyRssNum_(row[field.column]);
+      if (value === null || value < field.min || value > field.max) {
+        return;
+      }
+      samples.push({
+        id: source + ':' + datetime + ':' + field.type,
+        type: field.type,
+        value,
+        unit: field.unit,
+        datetime,
+      });
+    });
+  });
+  return samples;
+};
+
+const appleHealthSort_ = samples =>
+  samples.sort((a, b) => {
+    const diff = Date.parse(a.datetime) - Date.parse(b.datetime);
+    return diff !== 0 ? diff : a.id < b.id ? -1 : 1;
+  });
+
+// Pure assembly: both sources, since-filtered, sent-filtered,
+// datetime ascending, capped. withings_measurements may not exist
+// yet; a missing sheet arrives as null/undefined and is ignored.
+export const buildAppleHealthSamples_ = (data, sentIds, sinceIso) => {
+  const sent = new Set(sentIds || []);
+  const sinceMs = sinceIso ? Date.parse(sinceIso) : NaN;
+  const all = [
+    ...appleHealthSamplesFromRows_(data && data.body_composition, 'body_composition'),
+    ...appleHealthSamplesFromRows_(
+      data && data.withings_measurements,
+      'withings_measurements'
+    ),
+  ];
+  return appleHealthSort_(
+    all.filter(
+      sample =>
+        !sent.has(sample.id) &&
+        (!Number.isFinite(sinceMs) || Date.parse(sample.datetime) >= sinceMs)
+    )
+  ).slice(0, APPLE_HEALTH_LIMIT);
+};
+
+export const appleHealthLatestDatetime_ = data => {
+  const all = [
+    ...appleHealthSamplesFromRows_(data && data.body_composition, 'body_composition'),
+    ...appleHealthSamplesFromRows_(
+      data && data.withings_measurements,
+      'withings_measurements'
+    ),
+  ];
+  let latest = '';
+  all.forEach(sample => {
+    if (!latest || Date.parse(sample.datetime) > Date.parse(latest)) {
+      latest = sample.datetime;
+    }
+  });
+  return latest;
+};
+
+// Pure POST body parsing: {"ids":[...]}. Anything else yields no ids
+// (the handler still answers ok, so the Shortcut never stalls).
+export const parseAppleHealthMarkIds_ = bodyText => {
+  try {
+    const parsed = JSON.parse(bodyText || '');
+    const ids = Array.isArray(parsed && parsed.ids)
+      ? parsed.ids
+      : typeof (parsed && parsed.ids) === 'string'
+        ? [parsed.ids]
+        : [];
+    return [...new Set(ids.map(id => String(id || '').trim()).filter(Boolean))];
+  } catch (error) {
+    return [];
+  }
+};
+
+const appleHealthAuthorized_ = params => {
+  const expected = getScriptProperty_(APPLE_HEALTH_TOKEN_PROPERTY);
+  return Boolean(expected && params && params.token && params.token === expected);
+};
+
+const readAppleHealthSentIds_ = () => {
+  const sheet = getSheet(APPLE_HEALTH_SENT_SHEET_NAME);
+  if (!sheet) {
+    return [];
+  }
+  return sheet
+    .getDataRange()
+    .getValues()
+    .slice(1)
+    .map(row => String((row && row[0]) || '').trim())
+    .filter(Boolean);
+};
+
+const markAppleHealthSent_ = ids => {
+  if (ids.length === 0) {
+    return;
+  }
+  const spreadsheet = getSpreadsheet();
+  let sheet = spreadsheet.getSheetByName(APPLE_HEALTH_SENT_SHEET_NAME);
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(APPLE_HEALTH_SENT_SHEET_NAME);
+    sheet.appendRow(APPLE_HEALTH_SENT_HEADERS);
+  }
+  const existing = new Set(readAppleHealthSentIds_());
+  const nowIso = new Date().toISOString();
+  const rows = ids.filter(id => !existing.has(id)).map(id => [id, nowIso]);
+  if (rows.length > 0) {
+    sheet
+      .getRange(sheet.getLastRow() + 1, 1, rows.length, APPLE_HEALTH_SENT_HEADERS.length)
+      .setValues(rows);
+  }
+};
+
+const serveAppleHealthGet_ = params => {
+  if (!appleHealthAuthorized_(params)) {
+    return createJsonOutput({ ok: false, status: 401, error: 'unauthorized' });
+  }
+  try {
+    const data = {
+      body_composition: readSheetObjects_('body_composition') || [],
+      withings_measurements: readSheetObjects_('withings_measurements') || [],
+    };
+    let since = getScriptProperty_(APPLE_HEALTH_SINCE_PROPERTY);
+    if (!since) {
+      since = appleHealthLatestDatetime_(data);
+      if (since) {
+        const properties = getScriptProperties_();
+        if (properties && properties.setProperty) {
+          properties.setProperty(APPLE_HEALTH_SINCE_PROPERTY, since);
+        }
+      }
+    }
+    return createJsonOutput({
+      samples: buildAppleHealthSamples_(data, readAppleHealthSentIds_(), since),
+    });
+  } catch (err) {
+    return createJsonOutput({
+      ok: false,
+      status: 502,
+      error: 'samples unavailable: ' + (err && err.message ? err.message : String(err)),
+    });
+  }
+};
+
+
+// Single doPost entry point: query-string actions (apple_health) and
+// JSON-body actions (withings_measurements) share the web app.
+export function doPost(e) {
+  const params = (e && e.parameter) || {};
+  if (params.action === 'apple_health') {
+    return handleAppleHealthPost_(e);
+  }
+  if (params.action) {
+    return createJsonOutput({ ok: false, status: 404, error: 'unknown action' });
+  }
+  return handleWithingsPost_(e);
 }
 
 // --- Work hours (presence-gas import) --------------------------------
