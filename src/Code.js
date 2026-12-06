@@ -27,6 +27,7 @@ const SHEET_NAMES = [
   "home_hours",
   "home_segments",
   "work_segments",
+  "withings_measurements",
 ];
 
 const getSpreadsheet = () =>
@@ -420,6 +421,27 @@ const readPayload_ = () => {
   const data = buildPayload_();
   writeCachedPayload_(data, PAYLOAD_CACHE_KEY);
   return data;
+};
+
+// Drops a chunked cache entry (a sheet cache or an assembled payload
+// cache) after a write, so the next read rebuilds from the sheet.
+// Readers gate on the :count key, so removing it is what invalidates;
+// the chunks are removed too when the count is sane. Best-effort, like
+// every other cache access here.
+const invalidateCachedJson_ = cacheKey => {
+  try {
+    const cache = CacheService.getScriptCache();
+    const count = Number(cache.get(`${cacheKey}:count`) || 0);
+    const keys = [`${cacheKey}:count`];
+    if (Number.isInteger(count) && count > 0 && count <= 10000) {
+      for (let i = 0; i < count; i += 1) {
+        keys.push(`${cacheKey}:${i}`);
+      }
+    }
+    cache.removeAll(keys);
+  } catch (error) {
+    // Cache is best-effort; the entry expires on its own.
+  }
 };
 
 // --- Activity-scope payload ----------------------------------------------
@@ -1399,6 +1421,404 @@ const serveWeeklyRss_ = params => {
   }
 };
 
+// --- Withings measurements ingest (doPost) ---------------------------
+// The home server scrapes Withings Body Comp measurements once a day
+// and POSTs them here; health-gas records them in its own
+// withings_measurements sheet (the GAS data-ownership rule: only
+// health-gas writes the health spreadsheet). The request is JSON:
+//   { action: 'withings_measurements', token: '...',
+//     measurements: [{ measured_at: '2026-12-06T20:56:00+09:00',
+//       weight_kg: 89.8, bmi: 31.4, body_fat_percent: null, ...,
+//       source: 'Withings Body Comp' }] }
+// Authentication is the WITHINGS_INGEST_TOKEN script property and
+// fails closed: while it is unset, or the token mismatches, every
+// request is refused (the same scheme as the weekly RSS token). The
+// token is never echoed into a response or a log.
+//
+// Rows are keyed by the measured_at instant, so reposting the same
+// measurement is idempotent. An existing row is merged, not replaced:
+// a non-null incoming value overwrites, while null/missing keeps the
+// stored value, so body-composition fields that arrive later fill in
+// without a weight-only repost erasing them. measured_at and
+// updated_at are stored as ISO strings (plain-text format set before
+// writing), never as Date cells; numeric fields are stored as real
+// numbers, with null/missing as empty cells.
+
+const WITHINGS_SHEET_NAME = 'withings_measurements';
+const WITHINGS_TOKEN_PROPERTY = 'WITHINGS_INGEST_TOKEN';
+const WITHINGS_DEFAULT_SOURCE = 'Withings Body Comp';
+const WITHINGS_HEADERS = [
+  'measured_at',
+  'weight_kg',
+  'bmi',
+  'body_fat_percent',
+  'fat_mass_kg',
+  'visceral_fat_level',
+  'lean_mass_kg',
+  'body_water_kg',
+  'bone_mass_kg',
+  'muscle_mass_kg',
+  'heart_rate_bpm',
+  'vascular_age_years',
+  'pulse_wave_velocity_m_s',
+  'nerve_health_score',
+  'source',
+  'updated_at',
+  'notes',
+];
+// Numeric fields in header order, with the plausible range for each.
+// The minimum is exclusive unless minInclusive is set; a value outside
+// the range is a deformed measurement and rejects the whole batch.
+const WITHINGS_NUMERIC_FIELDS_ = [
+  { name: 'weight_kg', min: 0, max: 500 },
+  { name: 'bmi', min: 0, max: 100 },
+  { name: 'body_fat_percent', min: 0, max: 100 },
+  { name: 'fat_mass_kg', min: 0, max: 500 },
+  { name: 'visceral_fat_level', min: 0, max: 100 },
+  { name: 'lean_mass_kg', min: 0, max: 500 },
+  { name: 'body_water_kg', min: 0, max: 500 },
+  { name: 'bone_mass_kg', min: 0, max: 50 },
+  { name: 'muscle_mass_kg', min: 0, max: 500 },
+  { name: 'heart_rate_bpm', min: 20, max: 250, minInclusive: true },
+  { name: 'vascular_age_years', min: 0, max: 120 },
+  { name: 'pulse_wave_velocity_m_s', min: 0, max: 30 },
+  { name: 'nerve_health_score', min: 0, max: 100, minInclusive: true },
+];
+const WITHINGS_MAX_BATCH = 100;
+const WITHINGS_MAX_BODY_CHARS = 262144;
+const WITHINGS_MAX_SOURCE_CHARS = 100;
+const WITHINGS_MAX_NOTES_CHARS = 500;
+// 1-based columns stored as plain text: measured_at, source,
+// updated_at, notes. Formatting them '@' before setValues keeps ISO
+// strings from becoming Date cells and keeps a leading '=' in
+// source/notes from becoming a formula.
+const WITHINGS_TEXT_COLUMNS_ = [1, 15, 16, 17];
+
+const withingsError_ = (status, message) => {
+  const error = new Error(message);
+  error.status = status;
+  return error;
+};
+
+// An ISO 8601 datetime with an explicit offset (Z or ±HH:MM). The
+// components are checked individually because Date.parse silently
+// rolls an unreal date such as 2026-02-30 over into March.
+const parseWithingsMeasuredAt_ = value => {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const text = value.trim();
+  const match = text.match(
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/
+  );
+  if (!match || !isRealDateKey_(text.slice(0, 10))) {
+    return null;
+  }
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = match[6] === undefined ? 0 : Number(match[6]);
+  if (hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
+  if (match[7] !== 'Z') {
+    const offsetHour = Number(match[7].slice(1, 3));
+    const offsetMinute = Number(match[7].slice(4, 6));
+    if (offsetHour > 14 || offsetMinute > 59 || (offsetHour === 14 && offsetMinute !== 0)) {
+      return null;
+    }
+  }
+  const ms = Date.parse(text);
+  return Number.isFinite(ms) ? { text, ms } : null;
+};
+
+const normalizeWithingsMeasurement_ = (item, index, nowMs) => {
+  const invalid = field =>
+    withingsError_(400, `measurements[${index}].${field} is invalid`);
+  if (!item || typeof item !== 'object' || Array.isArray(item)) {
+    throw withingsError_(400, `measurements[${index}] is invalid`);
+  }
+  const allowed = new Set([
+    'measured_at',
+    'source',
+    'notes',
+    ...WITHINGS_NUMERIC_FIELDS_.map(field => field.name),
+  ]);
+  if (Object.keys(item).some(key => !allowed.has(key))) {
+    throw withingsError_(400, `measurements[${index}] has an unknown field`);
+  }
+  const measured = parseWithingsMeasuredAt_(item.measured_at);
+  // A day of slack for clock skew; anything further out, or before
+  // 2000, is a scraping artifact rather than a measurement.
+  if (!measured || measured.ms < Date.UTC(2000, 0, 1) || measured.ms > nowMs + 24 * 60 * 60 * 1000) {
+    throw invalid('measured_at');
+  }
+  const values = {};
+  let numericCount = 0;
+  WITHINGS_NUMERIC_FIELDS_.forEach(field => {
+    const raw = item[field.name];
+    if (raw === null || raw === undefined || (typeof raw === 'string' && raw.trim() === '')) {
+      values[field.name] = null;
+      return;
+    }
+    // JSON numbers and numeric strings only: a bare Number() would
+    // invent measurements out of booleans and arrays.
+    const num =
+      typeof raw === 'number' ? raw : typeof raw === 'string' ? normalizedNumberValue_(raw) : null;
+    const belowMin = field.minInclusive ? num < field.min : num <= field.min;
+    if (num === null || !Number.isFinite(num) || belowMin || num > field.max) {
+      throw invalid(field.name);
+    }
+    values[field.name] = num;
+    numericCount += 1;
+  });
+  if (numericCount === 0) {
+    throw withingsError_(400, `measurements[${index}] has no measurement values`);
+  }
+  // A component mass cannot exceed the total weight it is part of.
+  if (values.weight_kg !== null) {
+    ['fat_mass_kg', 'lean_mass_kg', 'body_water_kg', 'bone_mass_kg', 'muscle_mass_kg'].forEach(
+      name => {
+        if (values[name] !== null && values[name] > values.weight_kg) {
+          throw invalid(name);
+        }
+      }
+    );
+  }
+  const textField = (name, maxChars) => {
+    const raw = item[name];
+    if (raw === null || raw === undefined || (typeof raw === 'string' && raw.trim() === '')) {
+      return '';
+    }
+    if (typeof raw !== 'string' || raw.trim().length > maxChars) {
+      throw invalid(name);
+    }
+    return raw.trim();
+  };
+  return {
+    measuredAt: measured.text,
+    measuredMs: measured.ms,
+    values,
+    // '' means "not provided": the merge keeps the stored value, and
+    // an insert falls back to the default source / empty notes.
+    source: textField('source', WITHINGS_MAX_SOURCE_CHARS),
+    notes: textField('notes', WITHINGS_MAX_NOTES_CHARS),
+  };
+};
+
+// Validates the batch and merges duplicate instants within it (later
+// non-null values win), so inserted + updated counts unique rows.
+const normalizeWithingsBatch_ = (measurements, nowMs) => {
+  if (!Array.isArray(measurements) || measurements.length === 0) {
+    throw withingsError_(400, 'measurements must be a non-empty array');
+  }
+  if (measurements.length > WITHINGS_MAX_BATCH) {
+    throw withingsError_(400, `measurements exceeds the batch limit of ${WITHINGS_MAX_BATCH}`);
+  }
+  const byMs = new Map();
+  measurements.forEach((item, index) => {
+    const measurement = normalizeWithingsMeasurement_(item, index, nowMs);
+    const existing = byMs.get(measurement.measuredMs);
+    if (!existing) {
+      byMs.set(measurement.measuredMs, measurement);
+      return;
+    }
+    WITHINGS_NUMERIC_FIELDS_.forEach(field => {
+      if (measurement.values[field.name] !== null) {
+        existing.values[field.name] = measurement.values[field.name];
+      }
+    });
+    if (measurement.source) {
+      existing.source = measurement.source;
+    }
+    if (measurement.notes) {
+      existing.notes = measurement.notes;
+    }
+  });
+  return [...byMs.values()];
+};
+
+// Returns the sheet and its current values, creating the sheet (or
+// initializing an empty one) with the header row when needed. A sheet
+// whose header differs from the expected one is left untouched and
+// reported as an error instead of being overwritten.
+const ensureWithingsSheet_ = () => {
+  const spreadsheet = getSpreadsheet();
+  let sheet = spreadsheet.getSheetByName(WITHINGS_SHEET_NAME);
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(WITHINGS_SHEET_NAME);
+  }
+  const values = sheet.getDataRange().getValues();
+  const isEmpty =
+    values.length === 0 ||
+    values.every(
+      row => !Array.isArray(row) || row.every(cell => cell === '' || cell === null || cell === undefined)
+    );
+  if (isEmpty) {
+    WITHINGS_TEXT_COLUMNS_.forEach(col =>
+      sheet.getRange(1, col, 1, 1).setNumberFormat('@')
+    );
+    sheet.getRange(1, 1, 1, WITHINGS_HEADERS.length).setValues([WITHINGS_HEADERS]);
+    return { sheet, values: [WITHINGS_HEADERS] };
+  }
+  const header = values[0] || [];
+  const headerMatches =
+    WITHINGS_HEADERS.every((name, index) => header[index] === name) &&
+    header
+      .slice(WITHINGS_HEADERS.length)
+      .every(cell => cell === '' || cell === null || cell === undefined);
+  if (!headerMatches) {
+    throw withingsError_(409, 'withings_measurements header mismatch');
+  }
+  return { sheet, values };
+};
+
+const withingsRowMeasuredMs_ = cell => {
+  if (cell instanceof Date) {
+    return cell.getTime();
+  }
+  const parsed = parseWithingsMeasuredAt_(cell);
+  return parsed ? parsed.ms : NaN;
+};
+
+// Builds the sheet row for one measurement, merging into the existing
+// row when there is one (see the section comment for the merge rule).
+const buildWithingsRow_ = (measurement, existingRow, updatedAtIso) => {
+  const row = WITHINGS_HEADERS.map((unused, index) => {
+    const cell = existingRow ? existingRow[index] : '';
+    return cell === null || cell === undefined ? '' : cell;
+  });
+  // Keep the stored measured_at representation (usually +09:00) when
+  // the same instant is reposted in another offset; a Date cell or a
+  // blank is replaced by the incoming ISO string.
+  if (typeof row[0] !== 'string' || row[0] === '') {
+    row[0] = measurement.measuredAt;
+  }
+  WITHINGS_NUMERIC_FIELDS_.forEach((field, index) => {
+    if (measurement.values[field.name] !== null) {
+      row[1 + index] = measurement.values[field.name];
+    }
+  });
+  if (measurement.source) {
+    row[14] = measurement.source;
+  } else if (row[14] === '') {
+    row[14] = WITHINGS_DEFAULT_SOURCE;
+  }
+  row[15] = updatedAtIso;
+  if (measurement.notes) {
+    row[16] = measurement.notes;
+  }
+  return row;
+};
+
+const ingestWithingsMeasurements_ = measurements => {
+  const updatedAtIso = new Date().toISOString();
+  const { sheet, values } = ensureWithingsSheet_();
+  const rowIndexByMs = new Map();
+  values.forEach((row, index) => {
+    if (index === 0) {
+      return;
+    }
+    const ms = withingsRowMeasuredMs_(row && row[0]);
+    if (Number.isFinite(ms) && !rowIndexByMs.has(ms)) {
+      rowIndexByMs.set(ms, index);
+    }
+  });
+  const updates = [];
+  const inserts = [];
+  measurements.forEach(measurement => {
+    const rowIndex = rowIndexByMs.get(measurement.measuredMs);
+    if (rowIndex === undefined) {
+      inserts.push(buildWithingsRow_(measurement, null, updatedAtIso));
+    } else {
+      updates.push({
+        rowNumber: rowIndex + 1,
+        row: buildWithingsRow_(measurement, values[rowIndex], updatedAtIso),
+      });
+    }
+  });
+  const insertStartRow = values.length + 1;
+  WITHINGS_TEXT_COLUMNS_.forEach(col => {
+    updates.forEach(update =>
+      sheet.getRange(update.rowNumber, col, 1, 1).setNumberFormat('@')
+    );
+    if (inserts.length > 0) {
+      sheet.getRange(insertStartRow, col, inserts.length, 1).setNumberFormat('@');
+    }
+  });
+  updates.forEach(update =>
+    sheet.getRange(update.rowNumber, 1, 1, WITHINGS_HEADERS.length).setValues([update.row])
+  );
+  if (inserts.length > 0) {
+    sheet
+      .getRange(insertStartRow, 1, inserts.length, WITHINGS_HEADERS.length)
+      .setValues(inserts);
+  }
+  invalidateCachedJson_(`sheetcache:${WITHINGS_SHEET_NAME}`);
+  invalidateCachedJson_(PAYLOAD_CACHE_KEY);
+  return { inserted: inserts.length, updated: updates.length };
+};
+
+export function doPost(e) {
+  try {
+    const contents =
+      e && e.postData && typeof e.postData.contents === 'string' ? e.postData.contents : '';
+    if (!contents || contents.length > WITHINGS_MAX_BODY_CHARS) {
+      throw withingsError_(400, 'invalid request body');
+    }
+    let payload;
+    try {
+      payload = JSON.parse(contents);
+    } catch (parseError) {
+      throw withingsError_(400, 'invalid JSON body');
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw withingsError_(400, 'invalid request body');
+    }
+    if (payload.action !== WITHINGS_SHEET_NAME) {
+      throw withingsError_(400, 'unknown action');
+    }
+    const expected = getScriptProperty_(WITHINGS_TOKEN_PROPERTY);
+    if (!expected || typeof payload.token !== 'string' || payload.token !== expected) {
+      throw withingsError_(403, 'invalid token');
+    }
+    if (Object.keys(payload).some(key => !['action', 'token', 'measurements'].includes(key))) {
+      throw withingsError_(400, 'unknown field');
+    }
+    const measurements = normalizeWithingsBatch_(payload.measurements, Date.now());
+    // Serialize the read-modify-write so two overlapping posts cannot
+    // both insert the same instant.
+    let lock = null;
+    let lockAcquired = false;
+    if (typeof LockService !== 'undefined' && LockService.getScriptLock) {
+      lock = LockService.getScriptLock();
+      lockAcquired = lock.tryLock(30000);
+      if (!lockAcquired) {
+        throw withingsError_(409, 'busy');
+      }
+    }
+    let result;
+    try {
+      result = ingestWithingsMeasurements_(measurements);
+    } finally {
+      if (lockAcquired) {
+        lock.releaseLock();
+      }
+    }
+    return createJsonOutput({
+      ok: true,
+      action: WITHINGS_SHEET_NAME,
+      received: payload.measurements.length,
+      inserted: result.inserted,
+      updated: result.updated,
+    });
+  } catch (error) {
+    if (error && error.status) {
+      return createJsonOutput({ ok: false, status: error.status, error: error.message });
+    }
+    return createJsonOutput({ ok: false, status: 500, error: 'internal error' });
+  }
+}
+
 // --- Work hours (presence-gas import) --------------------------------
 // presence-gas keeps presence events for only 90 days, so every
 // morning the previous day's events are imported and the net time at
@@ -1942,6 +2362,12 @@ const NORMALIZE_NUMERIC_COLUMNS_ = {
     'snore_index', 'fl_index', 'rera_index', 'csr_min_per_day',
     'leak_median_l_min', 'leak_95th_l_min', 'pressure_median_cmh2o',
     'pressure_95th_cmh2o', 'pressure_max_cmh2o',
+  ],
+  withings_measurements: [
+    'weight_kg', 'bmi', 'body_fat_percent', 'fat_mass_kg', 'visceral_fat_level',
+    'lean_mass_kg', 'body_water_kg', 'bone_mass_kg', 'muscle_mass_kg',
+    'heart_rate_bpm', 'vascular_age_years', 'pulse_wave_velocity_m_s',
+    'nerve_health_score',
   ],
   work_hours: ['net_work_minutes', 'pair_count'],
   home_segments: ['start_minute', 'end_minute', 'minutes'],

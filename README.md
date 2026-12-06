@@ -1,15 +1,18 @@
 # Google Sheet Health Manager
 
-This is a Google Apps Script project that provides a read-only web API for the
+This is a Google Apps Script project that provides a web API for the
 health data stored in the "health" Google Sheet (Karasapo nutrition records,
 TANITA body composition, steps from Apple Health, and medication
-records).
+records). Reads are JSON/JSONP; the one write endpoint records Withings
+Body Comp measurements posted by the home server.
 
 ## Features
 
 - Provides a JSON and JSONP web API to read the sheet's content.
 - Can return all sheets at once, or a single sheet via the `sheet` parameter.
 - Requires authentication: a verified Google ID token, an owner session token, or a share token.
+- Accepts Withings measurements via `doPost()` (see below), authenticated
+  by the `WITHINGS_INGEST_TOKEN` script property.
 - Includes a local testing setup using Vitest.
 - Easy to build and deploy with npm scripts.
 - Provides an OpenAPI specification in `openapi.yaml`.
@@ -23,7 +26,8 @@ it reads data from the sheets in the `health` spreadsheet (`overview`,
 `daily_nutrition`, `steps`, `meals`, `body_composition`, `body_segments`,
 `goals_settings`, `data_dictionary`, `lab_results`, `chat_activity`,
 `chat_activity_hours`, `chat_activity_daily_hours`, `sleep_estimates`,
-`work_hours`, `home_hours`, `home_segments`) and returns them as a single
+`work_hours`, `home_hours`, `home_segments`, `work_segments`,
+`cpap_reports`, `withings_measurements`) and returns them as a single
 JSON object keyed by sheet name. The first row of each sheet is used as the keys.
 
 - Add `?sheet=steps` to get only one sheet (returned as an array of rows).
@@ -38,11 +42,57 @@ token, or a share token; unauthenticated requests are rejected.
 - Responses are served from a payload cache that a time-driven trigger
   refreshes every 5 minutes.
 
+### `doPost()` (Withings ingest)
+
+`POST` a JSON body to record Withings Body Comp measurements in the
+`withings_measurements` sheet (created with its header row on first use):
+
+```json
+{
+  "action": "withings_measurements",
+  "token": "<WITHINGS_INGEST_TOKEN script property>",
+  "measurements": [
+    {
+      "measured_at": "2026-01-02T07:30:00+09:00",
+      "weight_kg": 80.5,
+      "bmi": 28.1,
+      "body_fat_percent": null,
+      "source": "Withings Body Comp"
+    }
+  ]
+}
+```
+
+- Authentication fails closed: while `WITHINGS_INGEST_TOKEN` is unset, or
+  the token mismatches, every request is refused with
+  `{ "ok": false, "status": 403, "error": "invalid token" }`.
+- At most 100 measurements per request. `measured_at` must be an ISO 8601
+  datetime with an offset. Numeric fields (`weight_kg`, `bmi`,
+  `body_fat_percent`, `fat_mass_kg`, `visceral_fat_level`, `lean_mass_kg`,
+  `body_water_kg`, `bone_mass_kg`, `muscle_mass_kg`, `heart_rate_bpm`,
+  `vascular_age_years`, `pulse_wave_velocity_m_s`, `nerve_health_score`)
+  accept JSON numbers or numeric strings within plausible ranges;
+  `null`/missing/empty string means "no value". At least one numeric
+  field must be present per measurement. Unknown fields reject the
+  whole batch, as does any invalid value.
+- Rows are keyed by the `measured_at` instant, so reposting is
+  idempotent. An existing row is merged: non-null incoming values
+  overwrite, null/missing keeps the stored value, so body-composition
+  fields that arrive later fill in. `source` defaults to
+  `Withings Body Comp`; `notes` is optional.
+- `measured_at` and `updated_at` (the execution time) are stored as ISO
+  strings; numeric fields are stored as real numbers with empty cells
+  for missing values. If the existing sheet header differs from the
+  expected one, the request fails without touching the sheet.
+- Success returns `{ "ok": true, "action": "withings_measurements",
+  "received": N, "inserted": X, "updated": Y }`. The sheet and payload
+  caches are invalidated after a write.
+
 ## API Specification
 
 An OpenAPI 3.0 specification is available in [`openapi.yaml`](openapi.yaml).
 It documents the `doGet()` endpoint, including the optional `sheet`, `token`,
-and `callback` parameters.
+and `callback` parameters, and the `doPost()` Withings ingest.
 
 ## Local Development
 

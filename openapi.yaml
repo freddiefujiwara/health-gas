@@ -3,10 +3,12 @@ info:
   title: Google Sheet Health Manager API
   version: 1.0.0
   description: |
-    Read-only web API for reading health data from the "health" Google Sheet
-    via a Google Apps Script deployment. The API supports JSON and JSONP
-    responses, depending on whether a `callback` query parameter is supplied.
-    Every request requires a verified Google ID token, an owner session token, or a share token.
+    Web API for the health data in the "health" Google Sheet via a Google
+    Apps Script deployment. Reads support JSON and JSONP responses,
+    depending on whether a `callback` query parameter is supplied, and
+    require a verified Google ID token, an owner session token, or a
+    share token. The POST endpoint records Withings measurements and
+    requires the WITHINGS_INGEST_TOKEN script property value.
 servers:
   - url: https://script.google.com/macros/s/AKfycbx_placeholder
     description: Google Apps Script web app deployment (replace with the actual deployment URL)
@@ -42,6 +44,9 @@ paths:
               - work_hours
               - home_hours
               - home_segments
+              - work_segments
+              - cpap_reports
+              - withings_measurements
           description: Name of a single sheet to return.
         - in: query
           name: callback
@@ -60,3 +65,102 @@ paths:
             application/javascript:
               schema:
                 type: string
+    post:
+      summary: Record Withings measurements
+      description: |
+        Upserts Withings Body Comp measurements into the
+        withings_measurements sheet, keyed by the measured_at instant.
+        Existing rows are merged: non-null incoming values overwrite,
+        null/missing keeps the stored value. Authentication is the
+        WITHINGS_INGEST_TOKEN script property and fails closed while it
+        is unset. At most 100 measurements per request; unknown fields
+        or invalid values reject the whole batch.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - action
+                - token
+                - measurements
+              additionalProperties: false
+              properties:
+                action:
+                  type: string
+                  enum:
+                    - withings_measurements
+                token:
+                  type: string
+                  description: Value of the WITHINGS_INGEST_TOKEN script property.
+                measurements:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items:
+                    type: object
+                    required:
+                      - measured_at
+                    additionalProperties: false
+                    properties:
+                      measured_at:
+                        type: string
+                        description: ISO 8601 datetime with offset, e.g. 2026-01-02T07:30:00+09:00.
+                      weight_kg:
+                        type: number
+                        nullable: true
+                      bmi:
+                        type: number
+                        nullable: true
+                      body_fat_percent:
+                        type: number
+                        nullable: true
+                      fat_mass_kg:
+                        type: number
+                        nullable: true
+                      visceral_fat_level:
+                        type: number
+                        nullable: true
+                      lean_mass_kg:
+                        type: number
+                        nullable: true
+                      body_water_kg:
+                        type: number
+                        nullable: true
+                      bone_mass_kg:
+                        type: number
+                        nullable: true
+                      muscle_mass_kg:
+                        type: number
+                        nullable: true
+                      heart_rate_bpm:
+                        type: number
+                        nullable: true
+                      vascular_age_years:
+                        type: number
+                        nullable: true
+                      pulse_wave_velocity_m_s:
+                        type: number
+                        nullable: true
+                      nerve_health_score:
+                        type: number
+                        nullable: true
+                      source:
+                        type: string
+                        description: Defaults to Withings Body Comp.
+                      notes:
+                        type: string
+      responses:
+        '200':
+          description: |
+            Ingest result. Apps Script always returns HTTP 200; the
+            outcome is in the body: ok true with received/inserted/
+            updated counts, or ok false with a status (400 invalid
+            request, 403 invalid token, 409 header mismatch or busy,
+            500 internal error) and an error message.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
