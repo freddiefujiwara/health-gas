@@ -1,25 +1,48 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { doPost } from "../src/Code.js";
 
-const HEADERS = [
-  "measured_at",
+// body_composition as it exists for the TANITA rows, plus the
+// Withings-only columns the endpoint appends on first use.
+const BASE_HEADERS = [
+  "date",
+  "date_precision",
+  "measurement_type",
   "weight_kg",
   "bmi",
   "body_fat_percent",
   "fat_mass_kg",
-  "visceral_fat_level",
+  "muscle_mass_kg",
   "lean_mass_kg",
   "body_water_kg",
-  "bone_mass_kg",
-  "muscle_mass_kg",
+  "protein_mass_kg",
+  "estimated_bone_mass_kg",
+  "basal_metabolic_rate_kcal",
+  "visceral_fat_level",
+  "smi",
+  "leg_muscle_score",
+  "height_cm",
+  "registered_height_cm",
+  "waist_cm",
+  "clothing_weight_kg",
+  "measured_at",
+  "source",
+  "athlete_index",
+  "appendicular_skeletal_muscle_mass_kg",
+  "asm_bw_ratio",
+  "mm_h2",
+];
+const EXTRA_HEADERS = [
   "heart_rate_bpm",
   "vascular_age_years",
   "pulse_wave_velocity_m_s",
   "nerve_health_score",
-  "source",
-  "updated_at",
+  "bone_mass_kg",
   "notes",
+  "updated_at",
 ];
+const HEADERS = [...BASE_HEADERS, ...EXTRA_HEADERS];
+const rowOf = (values, headers = HEADERS) => headers.map((name) => values[name] ?? "");
+const cell = (row, name, headers = HEADERS) => row[headers.indexOf(name)];
 const NOW_ISO = "2026-12-06T12:00:00.000Z"; // 21:00 JST
 const TOKEN = "test-ingest-token";
 
@@ -102,7 +125,7 @@ beforeEach(() => {
   });
   vi.stubGlobal("SpreadsheetApp", {
     openById: () => ({
-      getSheetByName: (name) => (sheet && name === "withings_measurements" ? sheet : null),
+      getSheetByName: (name) => (sheet && name === "body_composition" ? sheet : null),
       insertSheet,
     }),
   });
@@ -180,10 +203,10 @@ describe("doPost withings_measurements authentication", () => {
 });
 
 describe("doPost withings_measurements insert", () => {
-  it("creates the sheet with headers and stores typed values", () => {
-    cacheStore.set("sheetcache:withings_measurements:count", "2");
-    cacheStore.set("sheetcache:withings_measurements:0", "[]");
-    cacheStore.set("sheetcache:withings_measurements:1", "[]");
+  it("creates body_composition with headers and stores typed values", () => {
+    cacheStore.set("sheetcache:body_composition:count", "2");
+    cacheStore.set("sheetcache:body_composition:0", "[]");
+    cacheStore.set("sheetcache:body_composition:1", "[]");
     cacheStore.set("payloadcache:full:count", "1");
     cacheStore.set("payloadcache:full:0", "{}");
     cacheStore.set("payloadcache:activity:count", "1");
@@ -197,53 +220,59 @@ describe("doPost withings_measurements insert", () => {
       inserted: 1,
       updated: 0,
     });
-    expect(insertSheet).toHaveBeenCalledWith("withings_measurements");
+    expect(insertSheet).toHaveBeenCalledWith("body_composition");
     expect(sheet.rows).toEqual([
       HEADERS,
-      [
-        "2026-01-02T07:30:00+09:00",
-        80.5,
-        28.1,
-        28.5,
-        "",
-        "",
-        "",
-        "",
-        "",
-        "",
-        62,
-        "",
-        "",
-        "",
-        "Withings Body Comp",
-        NOW_ISO,
-        "evening",
-      ],
+      rowOf({
+        date: "2026-01-02",
+        date_precision: "日まで確定",
+        measurement_type: "Withings Body Comp",
+        weight_kg: 80.5,
+        bmi: 28.1,
+        body_fat_percent: 28.5,
+        heart_rate_bpm: 62,
+        measured_at: "2026-01-02T07:30:00+09:00",
+        source: "Withings Body Comp",
+        notes: "evening",
+        updated_at: NOW_ISO,
+      }),
     ]);
-    // measured_at / source / updated_at / notes are plain-text formatted
-    // before writing so the ISO strings stay strings.
-    expect(sheet.setNumberFormatCalls).toContainEqual({
-      row: 2,
-      col: 1,
-      numRows: 1,
-      numCols: 1,
-      format: "@",
-    });
-    expect(sheet.setNumberFormatCalls).toContainEqual({
-      row: 2,
-      col: 16,
-      numRows: 1,
-      numCols: 1,
-      format: "@",
-    });
+    // Text columns are plain-text formatted before writing so the
+    // ISO strings and the date key stay strings.
+    for (const name of ["date", "measured_at", "source", "updated_at", "notes"]) {
+      expect(sheet.setNumberFormatCalls).toContainEqual({
+        row: 2,
+        col: HEADERS.indexOf(name) + 1,
+        numRows: 1,
+        numCols: 1,
+        format: "@",
+      });
+    }
     expect(lock.tryLock).toHaveBeenCalledWith(30000);
     expect(lock.releaseLock).toHaveBeenCalledTimes(1);
     // Sheet cache and full payload cache are invalidated; the activity
     // payload does not contain this sheet and is left alone.
-    expect(cacheStore.has("sheetcache:withings_measurements:count")).toBe(false);
-    expect(cacheStore.has("sheetcache:withings_measurements:0")).toBe(false);
+    expect(cacheStore.has("sheetcache:body_composition:count")).toBe(false);
+    expect(cacheStore.has("sheetcache:body_composition:0")).toBe(false);
     expect(cacheStore.has("payloadcache:full:count")).toBe(false);
     expect(cacheStore.has("payloadcache:activity:count")).toBe(true);
+  });
+
+  it("appends the Withings-only columns to an existing TANITA sheet", () => {
+    const tanitaRow = rowOf(
+      { date: "2026-01-01", weight_kg: 81.0, measured_at: "2026-01-01T14:00:00+09:00", source: "TANITA" },
+      BASE_HEADERS,
+    );
+    sheet = makeSheet([[...BASE_HEADERS], tanitaRow]);
+    doPost(ingest([measurement({ bone_mass_kg: 3.1 })]));
+    expect(lastJson().inserted).toBe(1);
+    expect(insertSheet).not.toHaveBeenCalled();
+    // Existing columns keep their order; extras land at the end and
+    // the TANITA row is untouched.
+    expect(sheet.rows[0]).toEqual(HEADERS);
+    expect(sheet.rows[1]).toEqual(tanitaRow);
+    expect(cell(sheet.rows[2], "bone_mass_kg")).toBe(3.1);
+    expect(cell(sheet.rows[2], "estimated_bone_mass_kg")).toBe("");
   });
 
   it("initializes an existing empty sheet and defaults source and notes", () => {
@@ -254,8 +283,8 @@ describe("doPost withings_measurements insert", () => {
     expect(lastJson().inserted).toBe(1);
     expect(insertSheet).not.toHaveBeenCalled();
     expect(sheet.rows[0]).toEqual(HEADERS);
-    expect(sheet.rows[1][14]).toBe("Withings Body Comp");
-    expect(sheet.rows[1][16]).toBe("");
+    expect(cell(sheet.rows[1], "source")).toBe("Withings Body Comp");
+    expect(cell(sheet.rows[1], "notes")).toBe("");
   });
 
   it("accepts numeric strings and stores them as numbers; empty strings are empty cells", () => {
@@ -263,10 +292,10 @@ describe("doPost withings_measurements insert", () => {
       ingest([measurement({ weight_kg: "80.5", bmi: "", body_fat_percent: "28.5" })]),
     );
     expect(lastJson().inserted).toBe(1);
-    expect(sheet.rows[1][1]).toBe(80.5);
-    expect(typeof sheet.rows[1][1]).toBe("number");
-    expect(sheet.rows[1][2]).toBe("");
-    expect(sheet.rows[1][3]).toBe(28.5);
+    expect(cell(sheet.rows[1], "weight_kg")).toBe(80.5);
+    expect(typeof cell(sheet.rows[1], "weight_kg")).toBe("number");
+    expect(cell(sheet.rows[1], "bmi")).toBe("");
+    expect(cell(sheet.rows[1], "body_fat_percent")).toBe(28.5);
   });
 
   it("merges duplicate instants within one batch and inserts the rest", () => {
@@ -285,32 +314,31 @@ describe("doPost withings_measurements insert", () => {
       updated: 0,
     });
     expect(sheet.rows).toHaveLength(3);
-    expect(sheet.rows[1][1]).toBe(80.5);
-    expect(sheet.rows[1][3]).toBe(28.5);
-    expect(sheet.rows[2][1]).toBe(90.1);
+    expect(cell(sheet.rows[1], "weight_kg")).toBe(80.5);
+    expect(cell(sheet.rows[1], "body_fat_percent")).toBe(28.5);
+    expect(cell(sheet.rows[2], "weight_kg")).toBe(90.1);
+    expect(cell(sheet.rows[2], "date")).toBe("2026-12-05");
+  });
+
+  it("derives the date key in JST, not in the posted offset", () => {
+    // 2026-01-01T22:30Z is 2026-01-02 07:30 in Tokyo.
+    doPost(ingest([measurement({ measured_at: "2026-01-01T22:30:00Z" })]));
+    expect(cell(sheet.rows[1], "date")).toBe("2026-01-02");
   });
 });
 
 describe("doPost withings_measurements upsert", () => {
-  const existingRow = () => [
-    "2026-01-02T07:30:00+09:00",
-    80.5,
-    28.1,
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "",
-    "Withings Body Comp",
-    "2026-12-06T11:57:00.000Z",
-    "",
-  ];
+  const existingRow = () =>
+    rowOf({
+      date: "2026-01-02",
+      date_precision: "日まで確定",
+      measurement_type: "Withings Body Comp",
+      weight_kg: 80.5,
+      bmi: 28.1,
+      measured_at: "2026-01-02T07:30:00+09:00",
+      source: "Withings Body Comp",
+      updated_at: "2026-12-06T11:57:00.000Z",
+    });
 
   it("fills in later body composition without erasing stored values", () => {
     sheet = makeSheet([HEADERS, existingRow()]);
@@ -335,21 +363,37 @@ describe("doPost withings_measurements upsert", () => {
     });
     expect(sheet.rows).toHaveLength(2);
     // The stored +09:00 representation and the stored weight survive.
-    expect(sheet.rows[1][0]).toBe("2026-01-02T07:30:00+09:00");
-    expect(sheet.rows[1][1]).toBe(80.5);
-    expect(sheet.rows[1][3]).toBe(28.5);
-    expect(sheet.rows[1][4]).toBe(25.6);
-    expect(sheet.rows[1][15]).toBe(NOW_ISO);
+    expect(cell(sheet.rows[1], "measured_at")).toBe("2026-01-02T07:30:00+09:00");
+    expect(cell(sheet.rows[1], "weight_kg")).toBe(80.5);
+    expect(cell(sheet.rows[1], "body_fat_percent")).toBe(28.5);
+    expect(cell(sheet.rows[1], "fat_mass_kg")).toBe(25.6);
+    expect(cell(sheet.rows[1], "updated_at")).toBe(NOW_ISO);
   });
 
   it("matches a Date cell and rewrites it as an ISO string", () => {
     const row = existingRow();
-    row[0] = new Date("2026-01-01T22:30:00Z");
+    row[HEADERS.indexOf("measured_at")] = new Date("2026-01-01T22:30:00Z");
     sheet = makeSheet([HEADERS, row]);
     doPost(ingest([measurement({ body_fat_percent: 28.5 })]));
     expect(lastJson().updated).toBe(1);
     expect(sheet.rows).toHaveLength(2);
-    expect(sheet.rows[1][0]).toBe("2026-01-02T07:30:00+09:00");
+    expect(cell(sheet.rows[1], "measured_at")).toBe("2026-01-02T07:30:00+09:00");
+  });
+
+  it("never overwrites a TANITA row at the same instant", () => {
+    const tanitaRow = rowOf({
+      date: "2026-01-02",
+      weight_kg: 81.0,
+      measured_at: "2026-01-02T07:30:00+09:00",
+      source: "TANITA",
+    });
+    sheet = makeSheet([HEADERS, tanitaRow]);
+    doPost(ingest([measurement()]));
+    expect(lastJson().inserted).toBe(1);
+    expect(lastJson().updated).toBe(0);
+    expect(sheet.rows).toHaveLength(3);
+    expect(sheet.rows[1]).toEqual(tanitaRow);
+    expect(cell(sheet.rows[2], "weight_kg")).toBe(80.5);
   });
 
   it("refuses to write when the existing header differs", () => {
@@ -359,7 +403,7 @@ describe("doPost withings_measurements upsert", () => {
     expect(lastJson()).toEqual({
       ok: false,
       status: 409,
-      error: "withings_measurements header mismatch",
+      error: "body_composition header mismatch",
     });
     expect(rows).toEqual([
       ["measured_at", "weight"],

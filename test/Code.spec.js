@@ -149,14 +149,15 @@ describe("doGet", () => {
     expect(single).toEqual([{ date: "2026-08-23", steps: 6148 }]);
   });
 
-  it("includes withings_measurements in the full payload and as a single sheet", () => {
+  it("has no withings_measurements sheet in the payload anymore", () => {
     doGet(authedEvent());
     const data = JSON.parse(mockContentService.setContent.mock.calls[0][0]);
-    expect(data.withings_measurements).toEqual([{ date: "2026-08-23", steps: 6148 }]);
+    expect(data.withings_measurements).toBeUndefined();
+    expect(data.body_composition).toEqual([{ date: "2026-08-23", steps: 6148 }]);
 
     doGet(authedEvent({ sheet: "withings_measurements" }));
     const single = JSON.parse(mockContentService.setContent.mock.calls[1][0]);
-    expect(single).toEqual([{ date: "2026-08-23", steps: 6148 }]);
+    expect(single).toEqual({ error: "sheet_not_found", sheet: "withings_measurements" });
   });
 
   it("serves the full payload from the assembled cache on later requests", () => {

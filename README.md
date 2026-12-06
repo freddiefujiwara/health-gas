@@ -27,7 +27,7 @@ it reads data from the sheets in the `health` spreadsheet (`overview`,
 `goals_settings`, `data_dictionary`, `lab_results`, `chat_activity`,
 `chat_activity_hours`, `chat_activity_daily_hours`, `sleep_estimates`,
 `work_hours`, `home_hours`, `home_segments`, `work_segments`,
-`cpap_reports`, `withings_measurements`) and returns them as a single
+`cpap_reports`) and returns them as a single
 JSON object keyed by sheet name. The first row of each sheet is used as the keys.
 
 - Add `?sheet=steps` to get only one sheet (returned as an array of rows).
@@ -52,7 +52,12 @@ token, or a share token; unauthenticated requests are rejected.
 ### `doPost()` (Withings ingest)
 
 `POST` a JSON body to record Withings Body Comp measurements in the
-`withings_measurements` sheet (created with its header row on first use):
+`body_composition` sheet, alongside the clinic TANITA rows (there is
+no Withings-only sheet). Columns `body_composition` does not have yet
+(`heart_rate_bpm`, `vascular_age_years`, `pulse_wave_velocity_m_s`,
+`nerve_health_score`, `bone_mass_kg`, `notes`, `updated_at`) are
+appended to the header row on first use; existing columns and rows
+are left as they are:
 
 ```json
 {
@@ -82,15 +87,18 @@ token, or a share token; unauthenticated requests are rejected.
   `null`/missing/empty string means "no value". At least one numeric
   field must be present per measurement. Unknown fields reject the
   whole batch, as does any invalid value.
-- Rows are keyed by the `measured_at` instant, so reposting is
-  idempotent. An existing row is merged: non-null incoming values
-  overwrite, null/missing keeps the stored value, so body-composition
-  fields that arrive later fill in. `source` defaults to
-  `Withings Body Comp`; `notes` is optional.
+- Rows are keyed by the `measured_at` instant plus the Withings
+  source, so reposting is idempotent and a TANITA row at the same
+  instant is never overwritten. An existing row is merged: non-null
+  incoming values overwrite, null/missing keeps the stored value, so
+  body-composition fields that arrive later fill in. `date` is the
+  JST date of `measured_at`, `date_precision` is `日まで確定`, and
+  `measurement_type` / `source` mark the row as Withings (`source`
+  defaults to `Withings Body Comp`); `notes` is optional.
 - `measured_at` and `updated_at` (the execution time) are stored as ISO
   strings; numeric fields are stored as real numbers with empty cells
-  for missing values. If the existing sheet header differs from the
-  expected one, the request fails without touching the sheet.
+  for missing values. If the existing `body_composition` header lacks
+  an expected column, the request fails without touching the sheet.
 - Success returns `{ "ok": true, "action": "withings_measurements",
   "received": N, "inserted": X, "updated": Y }`. The sheet and payload
   caches are invalidated after a write.
