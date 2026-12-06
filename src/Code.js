@@ -1937,15 +1937,11 @@ const handleAppleHealthPost_ = e => {
 // closed while unset. Apps Script cannot set an HTTP status code, so
 // refusals carry the status in the JSON body, like weekly_rss.
 // Sent ids live in the apple_health_sent sheet (never exposed via
-// SHEET_NAMES). The initial scope is the latest measurement set plus
-// everything after it: on the first GET, APPLE_HEALTH_SINCE is set to
-// the latest sample datetime and only samples at or after it are
-// served. Editing that property to an earlier ISO datetime backfills
-// history; deleting it re-baselines to the then-latest measurement
-// (sent marks are kept either way).
+// SHEET_NAMES). All history is in scope: every body_composition
+// measurement and every sleep_estimates row not yet marked sent is
+// served, oldest first, capped per GET with the remaining count.
 
 const APPLE_HEALTH_TOKEN_PROPERTY = 'APPLE_HEALTH_TOKEN';
-const APPLE_HEALTH_SINCE_PROPERTY = 'APPLE_HEALTH_SINCE';
 const APPLE_HEALTH_SENT_SHEET_NAME = 'apple_health_sent';
 const APPLE_HEALTH_SENT_HEADERS = ['id', 'marked_at'];
 const APPLE_HEALTH_LIMIT = 200;
@@ -2036,22 +2032,66 @@ const appleHealthSort_ = samples =>
 // now, so that is the only source. Sent ids recorded under the old
 // withings_measurements prefix still count as sent for the same
 // datetime and type, so nothing is served twice after the move.
-export const buildAppleHealthSamples_ = (data, sentIds, sinceIso) => {
+
+// Estimated sleep rows -> samples. date is the wake-up date and
+// sleep_start_est / sleep_end_est are HH:MM within the 20:00-08:00
+// window, so an evening start belongs to the previous day. Rows
+// whose interval is unparseable, non-positive, or over 16 hours are
+// skipped.
+export const appleHealthSleepSamplesFromRows_ = rows => {
+  if (!Array.isArray(rows)) {
+    return [];
+  }
+  const samples = [];
+  rows.forEach(row => {
+    if (!row || typeof row !== 'object' || !isRealDateKey_(String(row.date || ''))) {
+      return;
+    }
+    const startMatch = String(row.sleep_start_est || '').match(/^(\d{2}):(\d{2})$/);
+    const endMatch = String(row.sleep_end_est || '').match(/^(\d{2}):(\d{2})$/);
+    if (!startMatch || !endMatch) {
+      return;
+    }
+    const startHour = Number(startMatch[1]);
+    const endHour = Number(endMatch[1]);
+    if (startHour > 23 || endHour > 23 || Number(startMatch[2]) > 59 || Number(endMatch[2]) > 59) {
+      return;
+    }
+    const wakeMs = Date.parse(row.date + 'T00:00:00+09:00');
+    const startMs =
+      wakeMs + (startHour >= 12 ? -86400000 : 0) +
+      (startHour * 60 + Number(startMatch[2])) * 60000;
+    const endMs = wakeMs + (endHour * 60 + Number(endMatch[2])) * 60000;
+    const minutes = Math.round((endMs - startMs) / 60000);
+    if (minutes <= 0 || minutes > 960) {
+      return;
+    }
+    const iso = ms => new Date(ms + 9 * 3600000).toISOString().slice(0, 19) + '+09:00';
+    samples.push({
+      id: 'sleep_estimates:' + row.date + ':sleep',
+      type: 'sleep',
+      value: minutes,
+      unit: 'min',
+      datetime: iso(startMs),
+      endDatetime: iso(endMs),
+    });
+  });
+  return samples;
+};
+
+export const buildAppleHealthSamples_ = (data, sentIds) => {
   const sent = new Set(sentIds || []);
   (sentIds || []).forEach(id => {
     if (typeof id === 'string' && id.startsWith('withings_measurements:')) {
       sent.add('body_composition:' + id.slice('withings_measurements:'.length));
     }
   });
-  const sinceMs = sinceIso ? Date.parse(sinceIso) : NaN;
-  const all = appleHealthSamplesFromRows_(data && data.body_composition, 'body_composition');
-  return appleHealthSort_(
-    all.filter(
-      sample =>
-        !sent.has(sample.id) &&
-        (!Number.isFinite(sinceMs) || Date.parse(sample.datetime) >= sinceMs)
-    )
-  ).slice(0, APPLE_HEALTH_LIMIT);
+  const all = [
+    ...appleHealthSamplesFromRows_(data && data.body_composition, 'body_composition'),
+    ...appleHealthSleepSamplesFromRows_(data && data.sleep_estimates),
+  ];
+  const unsent = appleHealthSort_(all.filter(sample => !sent.has(sample.id)));
+  return { samples: unsent.slice(0, APPLE_HEALTH_LIMIT), remaining: unsent.length };
 };
 
 export const appleHealthLatestDatetime_ = data => {
@@ -2126,20 +2166,9 @@ const serveAppleHealthGet_ = params => {
   try {
     const data = {
       body_composition: readSheetObjects_('body_composition') || [],
+      sleep_estimates: readSheetObjects_('sleep_estimates') || [],
     };
-    let since = getScriptProperty_(APPLE_HEALTH_SINCE_PROPERTY);
-    if (!since) {
-      since = appleHealthLatestDatetime_(data);
-      if (since) {
-        const properties = getScriptProperties_();
-        if (properties && properties.setProperty) {
-          properties.setProperty(APPLE_HEALTH_SINCE_PROPERTY, since);
-        }
-      }
-    }
-    return createJsonOutput({
-      samples: buildAppleHealthSamples_(data, readAppleHealthSentIds_(), since),
-    });
+    return createJsonOutput(buildAppleHealthSamples_(data, readAppleHealthSentIds_()));
   } catch (err) {
     return createJsonOutput({
       ok: false,

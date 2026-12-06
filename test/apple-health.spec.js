@@ -186,8 +186,8 @@ describe("buildAppleHealthSamples_", () => {
     ],
   };
 
-  it("sorts ascending, filters sent ids and the since baseline", () => {
-    const all = buildAppleHealthSamples_(data, [], "");
+  it("sorts ascending and filters sent ids", () => {
+    const all = buildAppleHealthSamples_(data, []).samples;
     expect(all.map((s) => s.datetime)).toEqual([
       "2026-10-17T14:00:00+09:00",
       "2026-11-21T13:44:00+09:00",
@@ -196,19 +196,18 @@ describe("buildAppleHealthSamples_", () => {
     ]);
     // A sent mark recorded under the old withings_measurements
     // prefix still suppresses the same sample under its new id.
-    const filtered = buildAppleHealthSamples_(
-      data,
-      ["withings_measurements:2026-12-06T20:56:00+09:00:weight"],
-      "2026-11-21T13:44:00+09:00"
-    );
+    const filtered = buildAppleHealthSamples_(data, [
+      "withings_measurements:2026-12-06T20:56:00+09:00:weight",
+    ]).samples;
     expect(filtered.map((s) => s.id)).toEqual([
+      "body_composition:2026-10-17T14:00:00+09:00:weight",
       "body_composition:2026-11-21T13:44:00+09:00:weight",
       "body_composition:2026-12-06T20:56:00+09:00:bmi",
     ]);
   });
 
   it("tolerates missing data and caps at 200", () => {
-    expect(buildAppleHealthSamples_({ body_composition: [] }, [], "")).toEqual([]);
+    expect(buildAppleHealthSamples_({ body_composition: [] }, [])).toEqual({ samples: [], remaining: 0 });
     const many = {
       body_composition: Array.from({ length: 250 }, (_, i) => ({
         measured_at: `2026-01-01T00:${String(i % 60).padStart(2, "0")}:00+09:00`,
@@ -216,7 +215,9 @@ describe("buildAppleHealthSamples_", () => {
       })),
     };
     // Same-minute rows share an id; the cap still applies to the list.
-    expect(buildAppleHealthSamples_(many, [], "").length).toBe(200);
+    const capped = buildAppleHealthSamples_(many, []);
+    expect(capped.samples.length).toBe(200);
+    expect(capped.remaining).toBe(250);
   });
 
   it("finds the latest datetime", () => {
@@ -240,7 +241,6 @@ describe("doGet/doPost action=apple_health", () => {
     vi.clearAllMocks();
     sheets.clear();
     delete scriptProperties.APPLE_HEALTH_TOKEN;
-    delete scriptProperties.APPLE_HEALTH_SINCE;
     sheets.set("body_composition", makeSheet(bodyRows.map((row) => [...row])));
   });
 
@@ -257,18 +257,16 @@ describe("doGet/doPost action=apple_health", () => {
     expect(lastJson()).toMatchObject({ ok: false, status: 401 });
   });
 
-  it("serves only the latest set first, then marks idempotently", () => {
+  it("serves all history, then marks idempotently", () => {
     scriptProperties.APPLE_HEALTH_TOKEN = "expected-token";
     doGet({ parameter: { action: "apple_health", token: "expected-token" } });
     const first = lastJson();
-    expect(first.samples).toHaveLength(4);
-    expect(first.samples.every((s) => s.datetime === "2026-11-21T13:44:00+09:00")).toBe(true);
-    // Baseline persisted for later runs.
-    expect(scriptProperties.APPLE_HEALTH_SINCE).toBe("2026-11-21T13:44:00+09:00");
+    expect(first.samples).toHaveLength(8);
+    expect(first.remaining).toBe(8);
 
     // GET again: nothing was marked by GET.
     doGet({ parameter: { action: "apple_health", token: "expected-token" } });
-    expect(lastJson().samples).toHaveLength(4);
+    expect(lastJson().samples).toHaveLength(8);
 
     // Mark one id twice and an unknown id: all ok, no duplicates stored.
     const weightId = first.samples.find((s) => s.type === "weight").id;
@@ -284,23 +282,34 @@ describe("doGet/doPost action=apple_health", () => {
     expect(sentRows.filter((row) => row[0] === weightId)).toHaveLength(1);
 
     doGet({ parameter: { action: "apple_health", token: "expected-token" } });
-    expect(lastJson().samples.map((s) => s.type)).not.toContain("weight");
-    expect(lastJson().samples).toHaveLength(3);
+    expect(lastJson().samples).toHaveLength(7);
   });
 
-  it("backfills when APPLE_HEALTH_SINCE is moved earlier", () => {
+  it("serves estimated sleep with start and end", () => {
     scriptProperties.APPLE_HEALTH_TOKEN = "expected-token";
-    scriptProperties.APPLE_HEALTH_SINCE = "2026-01-01T00:00:00+09:00";
+    sheets.set("body_composition", makeSheet([["date", "weight_kg"]]));
+    sheets.set("sleep_estimates", makeSheet([
+      ["date", "sleep_start_est", "sleep_end_est", "duration_minutes_est"],
+      ["2026-01-02", "22:30", "05:30", 420],
+      ["2026-01-03", "bad", "05:30", 0],
+      ["2026-01-04", "01:00", "00:30", 0],
+    ]));
     doGet({ parameter: { action: "apple_health", token: "expected-token" } });
-    const datetimes = [...new Set(lastJson().samples.map((s) => s.datetime))];
-    expect(datetimes).toEqual(["2026-10-17T14:00:00+09:00", "2026-11-21T13:44:00+09:00"]);
+    expect(lastJson().samples).toEqual([{
+      id: "sleep_estimates:2026-01-02:sleep",
+      type: "sleep",
+      value: 420,
+      unit: "min",
+      datetime: "2026-01-01T22:30:00+09:00",
+      endDatetime: "2026-01-02T05:30:00+09:00",
+    }]);
   });
 
   it("returns empty samples and rejects unknown POST actions", () => {
     scriptProperties.APPLE_HEALTH_TOKEN = "expected-token";
     sheets.set("body_composition", makeSheet([["date", "weight_kg"]]));
     doGet({ parameter: { action: "apple_health", token: "expected-token" } });
-    expect(lastJson()).toEqual({ samples: [] });
+    expect(lastJson()).toEqual({ samples: [], remaining: 0 });
     doPost({ parameter: { action: "nope" }, postData: { contents: "{}" } });
     expect(lastJson()).toMatchObject({ ok: false, status: 404 });
   });

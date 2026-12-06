@@ -41,11 +41,11 @@ token, or a share token; unauthenticated requests are rejected.
 - Add `?action=weekly_rss` for the weekly review RSS feed.
 - Add `?action=apple_health&token=...` for the Apple Health import
   endpoint used by an iOS Shortcut: GET returns unsent measurement
-  samples (`weight`, `bodyFatPercentage`, `leanBodyMass`, `bmi`) as
-  `{"samples":[...]}`, and POST with body `{"ids":[...]}` marks them
-  sent. Gated by the `APPLE_HEALTH_TOKEN` script property. The initial
-  scope is the latest measurement set plus later ones
-  (`APPLE_HEALTH_SINCE` script property; move it earlier to backfill).
+  samples (`weight`, `bodyFatPercentage`, `leanBodyMass`, `bmi`, and
+  estimated `sleep` with `endDatetime`) as
+  `{"samples":[...],"remaining":N}`, and POST with body
+  `{"ids":[...]}` marks them sent. Gated by the `APPLE_HEALTH_TOKEN`
+  script property. All history is in scope.
 - Responses are served from a payload cache that a time-driven trigger
   refreshes every 5 minutes.
 
