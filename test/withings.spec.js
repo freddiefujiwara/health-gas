@@ -318,7 +318,7 @@ describe("doPost withings_measurements upsert", () => {
     doPost(
       ingest([
         measurement({
-          measured_at: "2026-12-06T11:56:00Z",
+          measured_at: "2026-01-01T22:30:00Z",
           weight_kg: null,
           bmi: null,
           body_fat_percent: 28.5,
@@ -344,7 +344,7 @@ describe("doPost withings_measurements upsert", () => {
 
   it("matches a Date cell and rewrites it as an ISO string", () => {
     const row = existingRow();
-    row[0] = new Date("2026-12-06T11:56:00Z");
+    row[0] = new Date("2026-01-01T22:30:00Z");
     sheet = makeSheet([HEADERS, row]);
     doPost(ingest([measurement({ body_fat_percent: 28.5 })]));
     expect(lastJson().updated).toBe(1);
