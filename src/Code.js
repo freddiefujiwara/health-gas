@@ -2047,6 +2047,27 @@ export const appleHealthSleepSamplesFromRows_ = rows => {
     if (!row || typeof row !== 'object' || !isRealDateKey_(String(row.date || ''))) {
       return;
     }
+    // Multiple intervals: one sample per interval when the
+    // intervals JSON column is present and valid.
+    let intervals = null;
+    try { intervals = JSON.parse(String(row.intervals || '')); } catch (e) { intervals = null; }
+    if (Array.isArray(intervals) && intervals.length) {
+      const iso = ms => new Date(ms + 9 * 3600000).toISOString().slice(0, 19) + '+09:00';
+      let valid = 0;
+      intervals.forEach(iv => {
+        const startMs = Date.parse(iv && iv.start);
+        const endMs = Date.parse(iv && iv.end);
+        const minutes = Math.round((endMs - startMs) / 60000);
+        if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || minutes <= 0 || minutes > 960) return;
+        valid += 1;
+        samples.push({
+          id: 'sleep_estimates:' + row.date + ':sleep:' + iso(startMs),
+          type: 'sleep', value: minutes, unit: 'min',
+          datetime: iso(startMs), endDatetime: iso(endMs),
+        });
+      });
+      if (valid) return;
+    }
     const startMatch = String(row.sleep_start_est || '').match(/^(\d{2}):(\d{2})$/);
     const endMatch = String(row.sleep_end_est || '').match(/^(\d{2}):(\d{2})$/);
     if (!startMatch || !endMatch) {
@@ -2123,7 +2144,13 @@ export const buildAppleHealthSamples_ = (data, sentIds) => {
     ...appleHealthSleepSamplesFromRows_(data && data.sleep_estimates),
     ...appleHealthBloodPressureSamplesFromRows_(data && data.lab_results),
   ];
-  const unsent = appleHealthSort_(all.filter(sample => !sent.has(sample.id)));
+  const unsent = appleHealthSort_(all.filter(sample => {
+    if (sent.has(sample.id)) return false;
+    // A date already sent in the old single-interval form must not
+    // be resent as multiple intervals.
+    const m = sample.id.match(/^(sleep_estimates:\d{4}-\d{2}-\d{2}:sleep):/);
+    return !(m && sent.has(m[1]));
+  }));
   return { samples: unsent.slice(0, APPLE_HEALTH_LIMIT), remaining: unsent.length };
 };
 
