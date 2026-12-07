@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   appleHealthDatetime_,
   appleHealthLatestDatetime_,
+  appleHealthBloodPressureSamplesFromRows_,
   appleHealthSamplesFromRows_,
   buildAppleHealthSamples_,
   doGet,
@@ -312,5 +313,18 @@ describe("doGet/doPost action=apple_health", () => {
     expect(lastJson()).toEqual({ samples: [], remaining: 0 });
     doPost({ parameter: { action: "nope" }, postData: { contents: "{}" } });
     expect(lastJson()).toMatchObject({ ok: false, status: 404 });
+  });
+});
+
+describe("blood pressure samples", () => {
+  it("pairs systolic/diastolic and uses source time", () => {
+    const rows=[
+      {date:"2026-01-02",item:"最高血圧",value:"120",source:"測定票（9:05測定）"},
+      {date:"2026-01-02",item:"最低血圧",value:"80",source:"測定票（9:05測定）"},
+      {date:"2026-01-03",item:"最高血圧",value:"130",source:"健診"},
+    ];
+    expect(appleHealthBloodPressureSamplesFromRows_(rows)).toEqual([
+      {id:"lab_results:2026-01-02T09:05:00+09:00:bloodPressure",type:"bloodPressure",value:120,diastolic:80,unit:"mmHg",datetime:"2026-01-02T09:05:00+09:00"},
+    ]);
   });
 });
