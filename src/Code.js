@@ -2079,6 +2079,38 @@ export const appleHealthSleepSamplesFromRows_ = rows => {
   return samples;
 };
 
+// Blood pressure rows -> paired samples. lab_results stores systolic
+// and diastolic as separate rows; pair them by date + source, taking
+// the measurement time from the source note ("H:MM測定") when present.
+export const appleHealthBloodPressureSamplesFromRows_ = rows => {
+  if (!Array.isArray(rows)) return [];
+  const groups = new Map();
+  rows.forEach(row => {
+    if (!row || typeof row !== 'object' || !isRealDateKey_(String(row.date || ''))) return;
+    if (row.item !== '最高血圧' && row.item !== '最低血圧') return;
+    const value = weeklyRssNum_(row.value);
+    if (value === null) return;
+    const key = row.date + '|' + String(row.source || '');
+    if (!groups.has(key)) groups.set(key, { date: row.date, source: String(row.source || '') });
+    const g = groups.get(key);
+    if (row.item === '最高血圧' && g.systolic === undefined) g.systolic = value;
+    if (row.item === '最低血圧' && g.diastolic === undefined) g.diastolic = value;
+  });
+  const samples = [];
+  groups.forEach(g => {
+    if (g.systolic === undefined || g.diastolic === undefined) return;
+    if (g.systolic < 60 || g.systolic > 260 || g.diastolic < 30 || g.diastolic > 180) return;
+    if (g.systolic <= g.diastolic) return;
+    const m = g.source.match(/(\d{1,2}):(\d{2})測定/);
+    const time = m && Number(m[1]) <= 23 && Number(m[2]) <= 59
+      ? String(m[1]).padStart(2, '0') + ':' + m[2] + ':00'
+      : '00:00:00';
+    const datetime = g.date + 'T' + time + '+09:00';
+    samples.push({ id: 'lab_results:' + datetime + ':bloodPressure', type: 'bloodPressure', value: g.systolic, diastolic: g.diastolic, unit: 'mmHg', datetime });
+  });
+  return samples;
+};
+
 export const buildAppleHealthSamples_ = (data, sentIds) => {
   const sent = new Set(sentIds || []);
   (sentIds || []).forEach(id => {
@@ -2089,6 +2121,7 @@ export const buildAppleHealthSamples_ = (data, sentIds) => {
   const all = [
     ...appleHealthSamplesFromRows_(data && data.body_composition, 'body_composition'),
     ...appleHealthSleepSamplesFromRows_(data && data.sleep_estimates),
+    ...appleHealthBloodPressureSamplesFromRows_(data && data.lab_results),
   ];
   const unsent = appleHealthSort_(all.filter(sample => !sent.has(sample.id)));
   return { samples: unsent.slice(0, APPLE_HEALTH_LIMIT), remaining: unsent.length };
@@ -2167,6 +2200,7 @@ const serveAppleHealthGet_ = params => {
     const data = {
       body_composition: readSheetObjects_('body_composition') || [],
       sleep_estimates: readSheetObjects_('sleep_estimates') || [],
+      lab_results: readSheetObjects_('lab_results') || [],
     };
     return createJsonOutput(buildAppleHealthSamples_(data, readAppleHealthSentIds_()));
   } catch (err) {
