@@ -328,3 +328,24 @@ describe("blood pressure samples", () => {
     ]);
   });
 });
+
+describe("sleep intervals", () => {
+  it("serves one sample per interval and suppresses dates sent in old form", () => {
+    const row = {
+      date: "2026-01-02", sleep_start_est: "22:30", sleep_end_est: "05:30",
+      intervals: JSON.stringify([
+        { start: "2026-01-01T22:30:00+09:00", end: "2026-01-02T01:30:00+09:00", minutes: 180 },
+        { start: "2026-01-02T02:30:00+09:00", end: "2026-01-02T05:30:00+09:00", minutes: 180 },
+        { start: "bad", end: "2026-01-02T06:30:00+09:00", minutes: 60 },
+      ]),
+    };
+    const out = buildAppleHealthSamples_({ sleep_estimates: [row] }, []);
+    expect(out.samples.map((s) => [s.id, s.value])).toEqual([
+      ["sleep_estimates:2026-01-02:sleep:2026-01-01T22:30:00+09:00", 180],
+      ["sleep_estimates:2026-01-02:sleep:2026-01-02T02:30:00+09:00", 180],
+    ]);
+    const sentOld = buildAppleHealthSamples_(
+      { sleep_estimates: [row] }, ["sleep_estimates:2026-01-02:sleep"]);
+    expect(sentOld.samples).toEqual([]);
+  });
+});
