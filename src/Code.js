@@ -2299,13 +2299,41 @@ export const parsePresenceTimestamp_ = value => {
   return Date.parse(text);
 };
 
+const PRESENCE_MINUTE_MS = 60 * 1000;
+
+const presenceDayStart_ = dateKey => Date.parse(dateKey + 'T00:00:00+09:00');
+
+// Shared input boundary for both timelines. Scope is applied before
+// flicker removal: work considers only the target day, while home
+// also needs the events around midnight to infer the starting state.
+const preparePresenceEvents_ = (events, place, inScope = () => true) =>
+  (events || [])
+    .map(ev => ({
+      at: parsePresenceTimestamp_(ev && ev.timestamp),
+      action: ev && ev.action,
+      place: ev && ev.place,
+      person: ev && ev.person,
+    }))
+    .filter(ev => ev.person === PRESENCE_PERSON)
+    .filter(ev => ev.place === place && (ev.action === 'arrive' || ev.action === 'leave'))
+    .filter(ev => Number.isFinite(ev.at) && inScope(ev.at))
+    .sort((a, b) => a.at - b.at);
+
+const presenceSegment_ = (dayStart, startAt, endAt, state) => ({
+  startMinute: Math.round((startAt - dayStart) / PRESENCE_MINUTE_MS),
+  endMinute: Math.round((endAt - dayStart) / PRESENCE_MINUTE_MS),
+  state,
+});
+
+const isVisiblePresenceSegment_ = segment => segment.endMinute > segment.startMinute;
+
 // A Wi-Fi drop at home fires leave and arrive within seconds of each
 // other (in either order, when the two automations race). Such a
 // flicker pair is not a real outing: drop both events before
 // summarizing, so a momentary disconnect cannot flip the state for
 // the rest of the day. A genuine out-and-back takes longer than the
 // window, so it is kept.
-const FLICKER_WINDOW_MS = 60 * 1000;
+const FLICKER_WINDOW_MS = PRESENCE_MINUTE_MS;
 
 const dropFlickerPairs_ = sortedEvents => {
   const kept = [];
@@ -2334,30 +2362,19 @@ const dropFlickerPairs_ = sortedEvents => {
 // 'work') so the dashboard can plot the work bands; an unclosed
 // arrive contributes no segment.
 export const summarizeWorkDay_ = (events, dateKey) => {
-  const work = (events || [])
-    .map(ev => ({
-      at: parsePresenceTimestamp_(ev && ev.timestamp),
-      action: ev && ev.action,
-      place: ev && ev.place,
-      person: ev && ev.person,
-    }))
-    .filter(ev => ev.person === PRESENCE_PERSON)
-    .filter(ev => ev.place === 'work' && (ev.action === 'arrive' || ev.action === 'leave'))
-    .filter(ev => Number.isFinite(ev.at) && jstDateKey_(ev.at) === dateKey)
-    .sort((a, b) => a.at - b.at);
+  const work = preparePresenceEvents_(events, 'work', at => jstDateKey_(at) === dateKey);
   const stays = dropFlickerPairs_(work);
   if (!stays.length) {
     return { status: '記録なし', netMinutes: null, firstArrive: '', lastLeave: '', pairCount: 0, segments: [] };
   }
-  const dayStart = Date.parse(dateKey + 'T00:00:00+09:00');
+  const dayStart = presenceDayStart_(dateKey);
   let openAt = null;
-  let complete = true;
   let pairCount = 0;
   let totalMinutes = 0;
   let firstArrive = '';
   let lastLeave = '';
   const segments = [];
-  stays.forEach(ev => {
+  for (const ev of stays) {
     if (ev.action === 'arrive') {
       if (!firstArrive) {
         firstArrive = jstHhmm_(ev.at);
@@ -2367,26 +2384,19 @@ export const summarizeWorkDay_ = (events, dateKey) => {
       }
     } else {
       if (openAt === null) {
-        return;
+        continue;
       }
       lastLeave = jstHhmm_(ev.at);
-      totalMinutes += (ev.at - openAt) / 60000;
+      totalMinutes += (ev.at - openAt) / PRESENCE_MINUTE_MS;
       pairCount += 1;
-      const seg = {
-        startMinute: Math.round((openAt - dayStart) / 60000),
-        endMinute: Math.round((ev.at - dayStart) / 60000),
-        state: 'work',
-      };
-      if (seg.endMinute > seg.startMinute) {
+      const seg = presenceSegment_(dayStart, openAt, ev.at, 'work');
+      if (isVisiblePresenceSegment_(seg)) {
         segments.push(seg);
       }
       openAt = null;
     }
-  });
-  if (openAt !== null) {
-    complete = false;
   }
-  const status = complete && pairCount > 0 ? '確定' : '未確定';
+  const status = openAt === null && pairCount > 0 ? '確定' : '未確定';
   return {
     status,
     netMinutes: status === '確定' ? Math.round(totalMinutes) : null,
@@ -2543,6 +2553,21 @@ const HOME_HOURS_HEADERS = [
   'notes',
 ];
 
+// The most recent pre-midnight event establishes the starting
+// state; events from the next day do not appear on today's timeline.
+const splitHomeEvents_ = (stableEvents, dayStart, dayEnd) => {
+  let initial = null;
+  const during = [];
+  for (const event of stableEvents) {
+    if (event.at < dayStart) {
+      initial = event.action;
+    } else if (event.at >= dayStart && event.at < dayEnd) {
+      during.push(event);
+    }
+  }
+  return { initial, during };
+};
+
 // Pure summary of one JST day's home events. Besides the totals it
 // returns the day's timeline as segments (minutes from midnight,
 // state 'home' or 'out') so the dashboard can show the flow of the
@@ -2550,26 +2575,13 @@ const HOME_HOURS_HEADERS = [
 // state is unknown (the earlier part of the day is simply not
 // covered).
 export const summarizeHomeDay_ = (events, dateKey) => {
-  const dayStart = Date.parse(dateKey + 'T00:00:00+09:00');
-  const dayEnd = dayStart + 24 * 60 * 60 * 1000;
-  const home = (events || [])
-    .map(ev => ({
-      at: parsePresenceTimestamp_(ev && ev.timestamp),
-      action: ev && ev.action,
-      place: ev && ev.place,
-      person: ev && ev.person,
-    }))
-    .filter(ev => ev.person === PRESENCE_PERSON)
-    .filter(ev => ev.place === 'home' && (ev.action === 'arrive' || ev.action === 'leave'))
-    .filter(ev => Number.isFinite(ev.at))
-    .sort((a, b) => a.at - b.at);
-  const stable = dropFlickerPairs_(home);
-  const before = stable.filter(ev => ev.at < dayStart);
-  const during = stable.filter(ev => ev.at >= dayStart && ev.at < dayEnd);
-  if (!before.length && !during.length) {
+  const dayStart = presenceDayStart_(dateKey);
+  const dayEnd = dayStart + 24 * 60 * PRESENCE_MINUTE_MS;
+  const stable = dropFlickerPairs_(preparePresenceEvents_(events, 'home'));
+  const { initial, during } = splitHomeEvents_(stable, dayStart, dayEnd);
+  if (initial === null && !during.length) {
     return { status: '記録なし', homeMinutes: null, firstLeave: '', lastArrive: '', outingCount: 0, segments: [] };
   }
-  const initial = before.length ? before[before.length - 1].action : null;
   let state = initial === null ? null : initial === 'arrive' ? 'home' : 'out';
   let openAt = state === 'home' ? dayStart : null;
   let segStart = dayStart;
@@ -2587,7 +2599,7 @@ export const summarizeHomeDay_ = (events, dateKey) => {
         firstLeave = jstHhmm_(ev.at);
       }
       if (openAt !== null) {
-        totalMinutes += (ev.at - openAt) / 60000;
+        totalMinutes += (ev.at - openAt) / PRESENCE_MINUTE_MS;
         openAt = null;
       }
       outingCount += 1;
@@ -2610,18 +2622,14 @@ export const summarizeHomeDay_ = (events, dateKey) => {
     }
   });
   if (openAt !== null) {
-    totalMinutes += (dayEnd - openAt) / 60000;
+    totalMinutes += (dayEnd - openAt) / PRESENCE_MINUTE_MS;
   }
   if (state !== null) {
     rawSegments.push({ startAt: segStart, endAt: dayEnd, state });
   }
   const segments = rawSegments
-    .map(seg => ({
-      startMinute: Math.round((seg.startAt - dayStart) / 60000),
-      endMinute: Math.round((seg.endAt - dayStart) / 60000),
-      state: seg.state,
-    }))
-    .filter(seg => seg.endMinute > seg.startMinute);
+    .map(({ startAt, endAt, state }) => presenceSegment_(dayStart, startAt, endAt, state))
+    .filter(isVisiblePresenceSegment_);
   return {
     status: '確定',
     homeMinutes: Math.round(totalMinutes),
