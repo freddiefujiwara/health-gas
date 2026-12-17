@@ -644,6 +644,10 @@ export function doGet(e) {
     return serveAppleHealthGet_(params);
   }
 
+  if (params.action === 'statusboard_summary') {
+    return serveStatusboardSummary_(params);
+  }
+
   let shareSession = null;
   try {
     if (params.action === 'exchange_session') {
@@ -2239,6 +2243,110 @@ const serveAppleHealthGet_ = params => {
   }
 };
 
+
+// --- StatusBoard summary (action=statusboard_summary) -----------------
+// Read-only summary for the StatusBoard widget:
+//   GET /exec?action=statusboard_summary&token=<redacted>
+//     -> {"ok":true,"weightDeltaKg":-0.3,
+//         "weightAsOf":"2030-01-02T07:30:00+09:00",
+//         "sleepMinutes":390,"sleepAsOf":"2030-01-02"}
+// weightDeltaKg is the latest body_composition weight minus the
+// previous measurement's weight (rounded to 0.1 kg); the weight
+// itself is never returned. sleepMinutes / sleepAsOf are the latest
+// sleep_estimates row's duration_minutes_est and its wake-up date
+// (an estimate, as the sheet name says). Fields with no usable data
+// are null. Token-gated by the STATUSBOARD_TOKEN script property,
+// failing closed while unset; this token grants nothing else, and
+// owner/share sessions do not substitute for it. Authentication
+// failure (and any internal failure) returns {"ok":false} only.
+
+const STATUSBOARD_TOKEN_PROPERTY = 'STATUSBOARD_TOKEN';
+
+const statusboardJstIso_ = ms =>
+  new Date(ms + 9 * 3600000).toISOString().slice(0, 19) + '+09:00';
+
+// Pure summary assembly from sheet rows in the shape
+// readSheetObjects_ returns.
+export const buildStatusboardSummary_ = data => {
+  const measurements = (Array.isArray(data && data.body_composition)
+    ? data.body_composition
+    : []
+  )
+    .map((row, index) => {
+      const weightKg = row ? weeklyRssNum_(row.weight_kg) : null;
+      const datetime = row ? appleHealthDatetime_(row) : null;
+      return {
+        index,
+        weightKg,
+        atMs: datetime ? Date.parse(datetime) : NaN,
+      };
+    })
+    .filter(
+      m =>
+        m.weightKg !== null &&
+        m.weightKg >= 10 &&
+        m.weightKg <= 500 &&
+        Number.isFinite(m.atMs)
+    )
+    .sort((a, b) => a.atMs - b.atMs || a.index - b.index);
+  const latest = measurements.length
+    ? measurements[measurements.length - 1]
+    : null;
+  // The previous measurement must be strictly earlier: two rows at
+  // the same instant (e.g. TANITA and Withings) are not a change.
+  const previous = latest
+    ? [...measurements].reverse().find(m => m.atMs < latest.atMs) || null
+    : null;
+  let weightDeltaKg = null;
+  if (latest && previous) {
+    weightDeltaKg = Math.round((latest.weightKg - previous.weightKg) * 10) / 10;
+    if (weightDeltaKg === 0) {
+      weightDeltaKg = 0; // never -0
+    }
+  }
+
+  let sleep = null;
+  (Array.isArray(data && data.sleep_estimates) ? data.sleep_estimates : [])
+    .forEach(row => {
+      if (!row) {
+        return;
+      }
+      const date = weeklyRssDate10_(row.date);
+      const minutes = weeklyRssCount_(row.duration_minutes_est);
+      if (!isRealDateKey_(date) || minutes === null || minutes <= 0 || minutes > 960) {
+        return;
+      }
+      // Latest wake-up date wins; a duplicated date keeps its last row.
+      if (!sleep || date >= sleep.date) {
+        sleep = { date, minutes: Math.round(minutes) };
+      }
+    });
+
+  return {
+    ok: true,
+    weightDeltaKg,
+    weightAsOf: latest ? statusboardJstIso_(latest.atMs) : null,
+    sleepMinutes: sleep ? sleep.minutes : null,
+    sleepAsOf: sleep ? sleep.date : null,
+  };
+};
+
+const serveStatusboardSummary_ = params => {
+  const expected = getScriptProperty_(STATUSBOARD_TOKEN_PROPERTY);
+  if (!expected || !params || !params.token || params.token !== expected) {
+    return createJsonOutput({ ok: false });
+  }
+  try {
+    return createJsonOutput(
+      buildStatusboardSummary_({
+        body_composition: readSheetObjects_('body_composition') || [],
+        sleep_estimates: readSheetObjects_('sleep_estimates') || [],
+      })
+    );
+  } catch (err) {
+    return createJsonOutput({ ok: false });
+  }
+};
 
 // Single doPost entry point: query-string actions (apple_health) and
 // JSON-body actions (withings_measurements) share the web app.
