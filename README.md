@@ -46,6 +46,17 @@ token, or a share token; unauthenticated requests are rejected.
   `{"samples":[...],"remaining":N}`, and POST with body
   `{"ids":[...]}` marks them sent. Gated by the `APPLE_HEALTH_TOKEN`
   script property. All history is in scope.
+- Add `?action=statusboard_summary&token=<redacted> for the
+  StatusBoard widget's read-only summary:
+  `{"ok":true,"weightDeltaKg":-0.3,"weightAsOf":"<ISO 8601 +09:00>",
+  "sleepMinutes":390,"sleepAsOf":"<YYYY-MM-DD>"}`. `weightDeltaKg`
+  is the latest `body_composition` weight minus the previous
+  measurement's (the weight itself is never returned), and the sleep
+  fields are the latest `sleep_estimates` row's estimated duration
+  and wake-up date; fields without usable data are `null`. Gated by
+  the `STATUSBOARD_TOKEN` script property and fails closed (while
+  unset, or on a token mismatch, the response is only
+  `{"ok":false}`); owner/share sessions do not substitute for it.
 - Responses are served from a payload cache that a time-driven trigger
   refreshes every 5 minutes.
 
