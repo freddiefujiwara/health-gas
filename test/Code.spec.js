@@ -149,6 +149,16 @@ describe("doGet", () => {
     expect(single).toEqual([{ date: "2026-08-23", steps: 6148 }]);
   });
 
+  it("includes medications in the full payload and as a single sheet", () => {
+    doGet(authedEvent());
+    const data = JSON.parse(mockContentService.setContent.mock.calls[0][0]);
+    expect(data.medications).toEqual([{ date: "2026-08-23", steps: 6148 }]);
+
+    doGet(authedEvent({ sheet: "medications" }));
+    const single = JSON.parse(mockContentService.setContent.mock.calls[1][0]);
+    expect(single).toEqual([{ date: "2026-08-23", steps: 6148 }]);
+  });
+
   it("has no withings_measurements sheet in the payload anymore", () => {
     doGet(authedEvent());
     const data = JSON.parse(mockContentService.setContent.mock.calls[0][0]);
