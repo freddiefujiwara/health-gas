@@ -19,6 +19,7 @@ const SHEET_NAMES = [
   "data_dictionary",
   "lab_results",
   "cpap_reports",
+  "medications",
   "chat_activity",
   "chat_activity_hours",
   "chat_activity_daily_hours",
