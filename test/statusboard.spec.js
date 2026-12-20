@@ -140,7 +140,7 @@ describe('doGet action=statusboard_summary', () => {
     ],
     steps: [
       ['date', 'steps', 'completeness'],
-      ['2030-01-01', 12345, '完了'],
+      ['2020-01-01', 12345, '完了'],
     ],
   };
   let properties;
@@ -205,7 +205,7 @@ describe('doGet action=statusboard_summary', () => {
       sleepMinutes: 390,
       sleepAsOf: '2030-01-02',
       stepsPreviousDay: 12345,
-      stepsAsOf: '2030-01-01',
+      stepsAsOf: '2020-01-01',
     });
   });
 
