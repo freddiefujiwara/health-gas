@@ -1,7 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   appleHealthDatetime_,
-  appleHealthLatestDatetime_,
   appleHealthBloodPressureSamplesFromRows_,
   appleHealthSamplesFromRows_,
   buildAppleHealthSamples_,
@@ -219,11 +218,6 @@ describe("buildAppleHealthSamples_", () => {
     const capped = buildAppleHealthSamples_(many, []);
     expect(capped.samples.length).toBe(200);
     expect(capped.remaining).toBe(250);
-  });
-
-  it("finds the latest datetime", () => {
-    expect(appleHealthLatestDatetime_(data)).toBe("2026-12-06T20:56:00+09:00");
-    expect(appleHealthLatestDatetime_({})).toBe("");
   });
 });
 

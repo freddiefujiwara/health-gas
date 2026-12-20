@@ -2159,17 +2159,6 @@ export const buildAppleHealthSamples_ = (data, sentIds) => {
   return { samples: unsent.slice(0, APPLE_HEALTH_LIMIT), remaining: unsent.length };
 };
 
-export const appleHealthLatestDatetime_ = data => {
-  const all = appleHealthSamplesFromRows_(data && data.body_composition, 'body_composition');
-  let latest = '';
-  all.forEach(sample => {
-    if (!latest || Date.parse(sample.datetime) > Date.parse(latest)) {
-      latest = sample.datetime;
-    }
-  });
-  return latest;
-};
-
 // Pure POST body parsing: {"ids":[...]}. Anything else yields no ids
 // (the handler still answers ok, so the Shortcut never stalls).
 export const parseAppleHealthMarkIds_ = bodyText => {
