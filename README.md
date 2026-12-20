@@ -49,11 +49,14 @@ token, or a share token; unauthenticated requests are rejected.
 - Add `?action=statusboard_summary&token=<redacted> for the
   StatusBoard widget's read-only summary:
   `{"ok":true,"weightDeltaKg":-0.3,"weightAsOf":"<ISO 8601 +09:00>",
-  "sleepMinutes":390,"sleepAsOf":"<YYYY-MM-DD>"}`. `weightDeltaKg`
+  "sleepMinutes":390,"sleepAsOf":"<YYYY-MM-DD>",
+  "stepsPreviousDay":12345,"stepsAsOf":"<YYYY-MM-DD>"}`. `weightDeltaKg`
   is the latest `body_composition` weight minus the previous
   measurement's (the weight itself is never returned), and the sleep
   fields are the latest `sleep_estimates` row's estimated duration
-  and wake-up date; fields without usable data are `null`. Gated by
+  and wake-up date, and the steps fields are the latest completed
+  `steps` row before today (Asia/Tokyo; today's partial row never
+  counts); fields without usable data are `null`. Gated by
   the `STATUSBOARD_TOKEN` script property and fails closed (while
   unset, or on a token mismatch, the response is only
   `{"ok":false}`); owner/share sessions do not substitute for it.

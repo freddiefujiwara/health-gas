@@ -2250,12 +2250,17 @@ const serveAppleHealthGet_ = params => {
 //   GET /exec?action=statusboard_summary&token=<redacted>
 //     -> {"ok":true,"weightDeltaKg":-0.3,
 //         "weightAsOf":"2030-01-02T07:30:00+09:00",
-//         "sleepMinutes":390,"sleepAsOf":"2030-01-02"}
+//         "sleepMinutes":390,"sleepAsOf":"2030-01-02",
+//         "stepsPreviousDay":12345,"stepsAsOf":"2030-01-01"}
 // weightDeltaKg is the latest body_composition weight minus the
 // previous measurement's weight (rounded to 0.1 kg); the weight
 // itself is never returned. sleepMinutes / sleepAsOf are the latest
 // sleep_estimates row's duration_minutes_est and its wake-up date
-// (an estimate, as the sheet name says). Fields with no usable data
+// (an estimate, as the sheet name says). stepsPreviousDay /
+// stepsAsOf are the latest completed steps row before today
+// (Asia/Tokyo): today's row is still partial, so it never counts
+// as the previous day, and a row marked partial is skipped too.
+// Fields with no usable data
 // are null. Token-gated by the STATUSBOARD_TOKEN script property,
 // failing closed while unset; this token grants nothing else, and
 // owner/share sessions do not substitute for it. Authentication
@@ -2268,7 +2273,7 @@ const statusboardJstIso_ = ms =>
 
 // Pure summary assembly from sheet rows in the shape
 // readSheetObjects_ returns.
-export const buildStatusboardSummary_ = data => {
+export const buildStatusboardSummary_ = (data, todayKey) => {
   const measurements = (Array.isArray(data && data.body_composition)
     ? data.body_composition
     : []
@@ -2323,12 +2328,43 @@ export const buildStatusboardSummary_ = data => {
       }
     });
 
+  let steps = null;
+  if (isRealDateKey_(todayKey)) {
+    (Array.isArray(data && data.steps) ? data.steps : [])
+      .forEach(row => {
+        if (!row) {
+          return;
+        }
+        const date = weeklyRssDate10_(row.date);
+        const count = weeklyRssCount_(row.steps);
+        const partial =
+          typeof row.completeness === 'string' &&
+          row.completeness.includes('途中');
+        if (
+          !isRealDateKey_(date) ||
+          date >= todayKey ||
+          count === null ||
+          count > 200000 ||
+          partial
+        ) {
+          return;
+        }
+        // Latest completed day before today wins; a duplicated
+        // date keeps its last row.
+        if (!steps || date >= steps.date) {
+          steps = { date, count: Math.round(count) };
+        }
+      });
+  }
+
   return {
     ok: true,
     weightDeltaKg,
     weightAsOf: latest ? statusboardJstIso_(latest.atMs) : null,
     sleepMinutes: sleep ? sleep.minutes : null,
     sleepAsOf: sleep ? sleep.date : null,
+    stepsPreviousDay: steps ? steps.count : null,
+    stepsAsOf: steps ? steps.date : null,
   };
 };
 
@@ -2339,10 +2375,14 @@ const serveStatusboardSummary_ = params => {
   }
   try {
     return createJsonOutput(
-      buildStatusboardSummary_({
-        body_composition: readSheetObjects_('body_composition') || [],
-        sleep_estimates: readSheetObjects_('sleep_estimates') || [],
-      })
+      buildStatusboardSummary_(
+        {
+          body_composition: readSheetObjects_('body_composition') || [],
+          sleep_estimates: readSheetObjects_('sleep_estimates') || [],
+          steps: readSheetObjects_('steps') || [],
+        },
+        statusboardJstIso_(Date.now()).slice(0, 10)
+      )
     );
   } catch (err) {
     return createJsonOutput({ ok: false });

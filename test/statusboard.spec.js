@@ -14,13 +14,19 @@ describe('buildStatusboardSummary_', () => {
         { date: '2030-01-01', duration_minutes_est: 420 },
         { date: '2030-01-02', duration_minutes_est: 390 },
       ],
-    });
+      steps: [
+        { date: '2030-01-01', steps: 12345, completeness: '完了' },
+        { date: '2030-01-02', steps: 678, completeness: '途中（当日分）' },
+      ],
+    }, '2030-01-02');
     expect(summary).toEqual({
       ok: true,
       weightDeltaKg: -0.3,
       weightAsOf: '2030-01-02T07:30:00+09:00',
       sleepMinutes: 390,
       sleepAsOf: '2030-01-02',
+      stepsPreviousDay: 12345,
+      stepsAsOf: '2030-01-01',
     });
     // The weight itself is never part of the summary.
     expect(JSON.stringify(summary)).not.toContain('69.7');
@@ -66,6 +72,8 @@ describe('buildStatusboardSummary_', () => {
       weightAsOf: null,
       sleepMinutes: null,
       sleepAsOf: null,
+      stepsPreviousDay: null,
+      stepsAsOf: null,
     });
     const oneMeasurement = buildStatusboardSummary_({
       body_composition: [
@@ -92,6 +100,33 @@ describe('buildStatusboardSummary_', () => {
   });
 });
 
+describe('buildStatusboardSummary_ previous-day steps', () => {
+  it('skips today, partial, invalid and future rows', () => {
+    const summary = buildStatusboardSummary_({
+      steps: [
+        { date: '2030-01-01', steps: 10000, completeness: '完了' },
+        { date: '2030-01-02', steps: 11000, completeness: '完了' },
+        { date: '2030-01-02', steps: 11111, completeness: '完了' },
+        { date: '2030-01-03', steps: 500, completeness: '途中（当日分）' },
+        { date: '2030-01-04', steps: 99999, completeness: '完了' },
+        { date: 'not-a-date', steps: 1 },
+        { date: '2030-01-02', steps: -5 },
+        null,
+      ],
+    }, '2030-01-03');
+    expect(summary.stepsPreviousDay).toBe(11111);
+    expect(summary.stepsAsOf).toBe('2030-01-02');
+  });
+
+  it('returns null steps without a valid today key', () => {
+    const summary = buildStatusboardSummary_({
+      steps: [{ date: '2030-01-01', steps: 10000 }],
+    }, 'junk');
+    expect(summary.stepsPreviousDay).toBeNull();
+    expect(summary.stepsAsOf).toBeNull();
+  });
+});
+
 describe('doGet action=statusboard_summary', () => {
   const sheets = {
     body_composition: [
@@ -102,6 +137,10 @@ describe('doGet action=statusboard_summary', () => {
     sleep_estimates: [
       ['date', 'duration_minutes_est'],
       ['2030-01-02', 390],
+    ],
+    steps: [
+      ['date', 'steps', 'completeness'],
+      ['2030-01-01', 12345, '完了'],
     ],
   };
   let properties;
@@ -165,6 +204,8 @@ describe('doGet action=statusboard_summary', () => {
       weightAsOf: '2030-01-02T07:30:00+09:00',
       sleepMinutes: 390,
       sleepAsOf: '2030-01-02',
+      stepsPreviousDay: 12345,
+      stepsAsOf: '2030-01-01',
     });
   });
 
