@@ -33,6 +33,69 @@ const SHEET_NAMES = [
 const getSpreadsheet = () =>
   SpreadsheetApp.openById(getScriptProperty_('SPREADSHEET_ID') || SPREADSHEET_ID);
 
+// --- UrlFetch consumption metering ---
+// Counts UrlFetchApp calls per Pacific-Time day (the daily UrlFetch
+// quota resets at midnight Pacific Time) in script properties under
+// urlfetch_count_YYYY-MM-DD, keeping the most recent 14 days. Read
+// back via action=urlfetch_stats. Metering is best-effort: a failure
+// here must never break the main flow, and it uses no UrlFetch itself.
+export const URLFETCH_COUNT_PREFIX_ = 'urlfetch_count_';
+
+export const urlFetchPacificDate_ = (nowMs) => {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date(nowMs));
+  const byType = {};
+  parts.forEach((part) => { byType[part.type] = part.value; });
+  return `${byType.year}-${byType.month}-${byType.day}`;
+};
+
+export const meterUrlFetch_ = (count) => {
+  try {
+    if (!count || count < 1) return;
+    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return;
+    const properties = PropertiesService.getScriptProperties();
+    const today = urlFetchPacificDate_(Date.now());
+    const key = URLFETCH_COUNT_PREFIX_ + today;
+    const current = parseInt(properties.getProperty(key) || '0', 10);
+    properties.setProperty(key, String((Number.isNaN(current) ? 0 : current) + count));
+    // Prune keys older than the most recent 14 days (today + 13).
+    if (properties.getProperties && properties.deleteProperty) {
+      const cutoffMs = Date.parse(`${today}T00:00:00Z`) - 13 * 24 * 60 * 60 * 1000;
+      Object.keys(properties.getProperties()).forEach((k) => {
+        const match = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+        if (match && Date.parse(`${match[1]}T00:00:00Z`) < cutoffMs) {
+          properties.deleteProperty(k);
+        }
+      });
+    }
+  } catch (err) { /* metering must never break the main flow */ }
+};
+
+export const urlFetchStats_ = () => {
+  const counts = {};
+  try {
+    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return counts;
+    const all = PropertiesService.getScriptProperties().getProperties() || {};
+    Object.keys(all).sort().forEach((k) => {
+      const match = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+      if (match) {
+        const n = parseInt(all[k], 10);
+        counts[match[1]] = Number.isNaN(n) ? 0 : n;
+      }
+    });
+  } catch (err) { /* return whatever was collected */ }
+  return counts;
+};
+
+export const fetchMetered_ = (...args) => {
+  meterUrlFetch_(1);
+  return UrlFetchApp.fetch(...args);
+};
+
 // --- Temporary share sessions (doctor viewing links) ---
 // A logged-in owner can issue a URL token that grants read-only access for
 // SHARE_TTL_SECONDS without a Google account. Sessions are stored in a
@@ -227,7 +290,7 @@ const verifyGoogleIdTokenOrThrow_ = idToken => {
   if (!oauthClientId) {
     throw new Error('missing GOOGLE_OAUTH_CLIENT_ID');
   }
-  const response = UrlFetchApp.fetch(
+  const response = fetchMetered_(
     `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`,
     { muteHttpExceptions: true }
   );
@@ -651,6 +714,10 @@ export function doGet(e) {
 
   let shareSession = null;
   try {
+    if (params.action === 'urlfetch_stats') {
+      requireOwnerAuth_(e);
+      return createJsonOutput({ ok: true, counts: urlFetchStats_() });
+    }
     if (params.action === 'exchange_session') {
       verifyGoogleIdTokenOrThrow_(extractIdToken_(e));
       return createJsonOutput(issueOwnerSession_());
@@ -2559,7 +2626,7 @@ const fetchPresenceEvents_ = sinceKey => {
     PRESENCE_PERSON +
     '&events=1&since=' +
     sinceKey;
-  const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+  const response = fetchMetered_(url, { muteHttpExceptions: true });
   if (response.getResponseCode() !== 200) {
     return null;
   }
