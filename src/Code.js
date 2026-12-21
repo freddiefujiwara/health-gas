@@ -33,6 +33,171 @@ const SHEET_NAMES = [
 const getSpreadsheet = () =>
   SpreadsheetApp.openById(getScriptProperty_('SPREADSHEET_ID') || SPREADSHEET_ID);
 
+// --- UrlFetch consumption metering ---
+// Counts UrlFetchApp calls per Pacific-Time day (the daily UrlFetch
+// quota resets at midnight Pacific Time) in script properties under
+// urlfetch_count_YYYY-MM-DD, keeping the most recent 14 days. Read
+// back via action=urlfetch_stats. Metering is best-effort: a failure
+// here must never break the main flow, and it uses no UrlFetch itself.
+export const URLFETCH_COUNT_PREFIX_ = 'urlfetch_count_';
+
+export const urlFetchPacificDate_ = (nowMs) => {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date(nowMs));
+  const byType = {};
+  parts.forEach((part) => { byType[part.type] = part.value; });
+  return `${byType.year}-${byType.month}-${byType.day}`;
+};
+
+// Counts are buffered in execution memory and written to script
+// properties only on flush: when 50 or more are pending, when the
+// next fetch happens 10+ seconds after the first pending count and
+// 20 or more are pending, when stats are read (any pending count),
+// and at the exit of the main entry points (doGet/doPost and the
+// main triggers) when 20 or more are pending. Below 20 pending at
+// exit (or on the 10-second check) the counts are discarded without
+// touching properties, so a one-fetch execution does no property
+// read/write at all. Metering is therefore best-effort and
+// under-counts small executions; it must never break the main flow.
+// A flush is one getProperty + one setProperty per pending day
+// (normally one day), held under the script lock so concurrent
+// executions cannot overwrite each other's increments.
+let urlFetchPending_ = {};
+let urlFetchPendingTotal_ = 0;
+let urlFetchPendingSinceMs_ = 0;
+let urlFetchPrunedDate_ = '';
+
+const URLFETCH_FLUSH_MIN_PENDING_ = 20;
+
+const discardUrlFetchPending_ = () => {
+  urlFetchPending_ = {};
+  urlFetchPendingTotal_ = 0;
+  urlFetchPendingSinceMs_ = 0;
+};
+
+export const flushUrlFetchCount_ = () => {
+  let lock = null;
+  let lockAcquired = false;
+  try {
+    if (!urlFetchPendingTotal_) return true;
+    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return false;
+    // Serialize the get+set below under the script lock so concurrent
+    // executions cannot read the same current value and overwrite
+    // each other's increments. If this execution already holds the
+    // script lock, the flush is already serialized and must not
+    // release the outer lock. If the lock cannot be obtained
+    // quickly, discard the pending counts (best-effort under-count)
+    // rather than block the main flow or write unlocked. Where
+    // LockService is unavailable (tests, other environments), flush
+    // without it instead of breaking.
+    try {
+      if (typeof LockService !== 'undefined' && LockService && LockService.getScriptLock) {
+        lock = LockService.getScriptLock();
+      }
+    } catch (err) { lock = null; }
+    if (lock && typeof lock.tryLock === 'function') {
+      let alreadyHeld = false;
+      try {
+        alreadyHeld = typeof lock.hasLock === 'function' && lock.hasLock();
+      } catch (err) { alreadyHeld = false; }
+      if (!alreadyHeld) {
+        let obtained = false;
+        try { obtained = lock.tryLock(1000); } catch (err) { obtained = false; }
+        if (!obtained) {
+          discardUrlFetchPending_();
+          return false;
+        }
+        lockAcquired = true;
+      }
+    }
+    const properties = PropertiesService.getScriptProperties();
+    Object.keys(urlFetchPending_).sort().forEach((date) => {
+      const key = 'urlfetch_count_' + date;
+      const current = parseInt(properties.getProperty(key) || '0', 10);
+      properties.setProperty(key, String((Number.isNaN(current) ? 0 : current) + urlFetchPending_[date]));
+      urlFetchPendingTotal_ -= urlFetchPending_[date];
+      delete urlFetchPending_[date];
+    });
+    if (!urlFetchPendingTotal_) urlFetchPendingSinceMs_ = 0;
+    // Prune keys older than the most recent 14 days (today + 13),
+    // at most once per Pacific day per execution.
+    const today = urlFetchPacificDate_(Date.now());
+    if (urlFetchPrunedDate_ !== today && properties.getProperties && properties.deleteProperty) {
+      urlFetchPrunedDate_ = today;
+      const cutoffMs = Date.parse(`${today}T00:00:00Z`) - 13 * 24 * 60 * 60 * 1000;
+      Object.keys(properties.getProperties() || {}).forEach((k) => {
+        const match = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+        if (match && Date.parse(`${match[1]}T00:00:00Z`) < cutoffMs) {
+          properties.deleteProperty(k);
+        }
+      });
+    }
+    return !urlFetchPendingTotal_;
+  } catch (err) { /* metering must never break the main flow */ return false; } finally {
+    if (lockAcquired && lock && typeof lock.releaseLock === 'function') {
+      try { lock.releaseLock(); } catch (err) { /* ignore */ }
+    }
+  }
+};
+
+// Entry-point exit flush: only write properties when at least 20
+// counts are pending. Smaller pending counts are discarded, so a
+// one-fetch execution does no property read/write at all; metering
+// is best-effort and under-counts such small executions.
+export const flushUrlFetchCountAtExit_ = () => {
+  if (urlFetchPendingTotal_ < URLFETCH_FLUSH_MIN_PENDING_) {
+    discardUrlFetchPending_();
+    return true;
+  }
+  return flushUrlFetchCount_();
+};
+
+export const meterUrlFetch_ = (count) => {
+  try {
+    const n = Math.floor(Number(count));
+    if (!Number.isFinite(n) || n < 1) return;
+    const nowMs = Date.now();
+    if (urlFetchPendingTotal_ >= URLFETCH_FLUSH_MIN_PENDING_ && urlFetchPendingSinceMs_
+      && nowMs - urlFetchPendingSinceMs_ >= 10000
+      && !flushUrlFetchCount_()) {
+      // Back off after a failed flush instead of retrying the
+      // property write on every following fetch.
+      urlFetchPendingSinceMs_ = nowMs;
+    }
+    if (!urlFetchPendingTotal_) urlFetchPendingSinceMs_ = nowMs;
+    const date = urlFetchPacificDate_(nowMs);
+    urlFetchPending_[date] = (urlFetchPending_[date] || 0) + n;
+    urlFetchPendingTotal_ += n;
+    if (urlFetchPendingTotal_ >= 50) flushUrlFetchCount_();
+  } catch (err) { /* metering must never break the main flow */ }
+};
+
+export const urlFetchStats_ = () => {
+  flushUrlFetchCount_();
+  const counts = {};
+  try {
+    if (typeof PropertiesService === 'undefined' || !PropertiesService.getScriptProperties) return counts;
+    const all = PropertiesService.getScriptProperties().getProperties() || {};
+    Object.keys(all).sort().forEach((k) => {
+      const match = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+      if (match) {
+        const n = parseInt(all[k], 10);
+        counts[match[1]] = Number.isNaN(n) ? 0 : n;
+      }
+    });
+  } catch (err) { /* return whatever was collected */ }
+  return counts;
+};
+
+export const fetchMetered_ = (...args) => {
+  meterUrlFetch_(1);
+  return UrlFetchApp.fetch(...args);
+};
+
 // --- Temporary share sessions (doctor viewing links) ---
 // A logged-in owner can issue a URL token that grants read-only access for
 // SHARE_TTL_SECONDS without a Google account. Sessions are stored in a
@@ -227,7 +392,7 @@ const verifyGoogleIdTokenOrThrow_ = idToken => {
   if (!oauthClientId) {
     throw new Error('missing GOOGLE_OAUTH_CLIENT_ID');
   }
-  const response = UrlFetchApp.fetch(
+  const response = fetchMetered_(
     `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`,
     { muteHttpExceptions: true }
   );
@@ -522,8 +687,12 @@ const readActivityPayload_ = () => {
 };
 
 function refreshPayloadCache() {
-  writeCachedPayload_(buildPayload_(), PAYLOAD_CACHE_KEY);
-  writeCachedPayload_(buildActivityPayload_(), ACTIVITY_PAYLOAD_CACHE_KEY);
+  try {
+    writeCachedPayload_(buildPayload_(), PAYLOAD_CACHE_KEY);
+    writeCachedPayload_(buildActivityPayload_(), ACTIVITY_PAYLOAD_CACHE_KEY);
+  } finally {
+    flushUrlFetchCountAtExit_();
+  }
 }
 
 function setupPayloadCacheTrigger() {
@@ -634,7 +803,7 @@ const computePeriodSummaries_ = dailyRows => {
   });
 };
 
-export function doGet(e) {
+function doGetInner_(e) {
   const params = (e && e.parameter) || {};
 
   if (params.action === 'weekly_rss') {
@@ -651,6 +820,10 @@ export function doGet(e) {
 
   let shareSession = null;
   try {
+    if (params.action === 'urlfetch_stats') {
+      requireOwnerAuth_(e);
+      return createJsonOutput({ ok: true, counts: urlFetchStats_() });
+    }
     if (params.action === 'exchange_session') {
       verifyGoogleIdTokenOrThrow_(extractIdToken_(e));
       return createJsonOutput(issueOwnerSession_());
@@ -702,6 +875,14 @@ export function doGet(e) {
     data._share = { expires_at: shareSession.expires_at };
   }
   return createJsonpOutput(data, params.callback);
+}
+
+export function doGet(e) {
+  try {
+    return doGetInner_(e);
+  } finally {
+    flushUrlFetchCountAtExit_();
+  }
 }
 
 // --- Weekly review RSS (action=weekly_rss) ------------------------------
@@ -2381,14 +2562,18 @@ const serveStatusboardSummary_ = params => {
 // Single doPost entry point: query-string actions (apple_health) and
 // JSON-body actions (withings_measurements) share the web app.
 export function doPost(e) {
-  const params = (e && e.parameter) || {};
-  if (params.action === 'apple_health') {
-    return handleAppleHealthPost_(e);
+  try {
+    const params = (e && e.parameter) || {};
+    if (params.action === 'apple_health') {
+      return handleAppleHealthPost_(e);
+    }
+    if (params.action) {
+      return createJsonOutput({ ok: false, status: 404, error: 'unknown action' });
+    }
+    return handleWithingsPost_(e);
+  } finally {
+    flushUrlFetchCountAtExit_();
   }
-  if (params.action) {
-    return createJsonOutput({ ok: false, status: 404, error: 'unknown action' });
-  }
-  return handleWithingsPost_(e);
 }
 
 // --- Work hours (presence-gas import) --------------------------------
@@ -2559,7 +2744,7 @@ const fetchPresenceEvents_ = sinceKey => {
     PRESENCE_PERSON +
     '&events=1&since=' +
     sinceKey;
-  const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+  const response = fetchMetered_(url, { muteHttpExceptions: true });
   if (response.getResponseCode() !== 200) {
     return null;
   }
@@ -2849,6 +3034,14 @@ const recordHomeHoursFromEvents_ = (events, dateKey) => {
 // Trigger entry point: records yesterday (JST). A failed fetch leaves
 // the day missing rather than writing a guessed row.
 function recordYesterdayWorkHours() {
+  try {
+    recordYesterdayWorkHoursInner_();
+  } finally {
+    flushUrlFetchCountAtExit_();
+  }
+}
+
+function recordYesterdayWorkHoursInner_() {
   const yesterdayKey = jstDateKey_(Date.now() - 24 * 60 * 60 * 1000);
   // Home hours need the state at the start of the day, so the fetch
   // reaches two days further back; the work summary only reads the
