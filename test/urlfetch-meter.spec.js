@@ -6,13 +6,18 @@ import * as Code from '../src/Code.js';
 // action=urlfetch_stats.
 
 let store;
+let setPropertyCalls;
 
 const installProperties = (seed = {}) => {
   store = { ...seed };
+  setPropertyCalls = [];
   global.PropertiesService = {
     getScriptProperties: vi.fn(() => ({
       getProperty: vi.fn((key) => (key in store ? store[key] : null)),
-      setProperty: vi.fn((key, value) => { store[key] = String(value); }),
+      setProperty: vi.fn((key, value) => {
+        setPropertyCalls.push(key);
+        store[key] = String(value);
+      }),
       deleteProperty: vi.fn((key) => { delete store[key]; }),
       getProperties: vi.fn(() => ({ ...store })),
     })),
@@ -26,6 +31,10 @@ const shiftDate = (dateStr, days) =>
     .toISOString().slice(0, 10);
 
 beforeEach(() => {
+  // Buffered counts live in module memory across tests in this file:
+  // flush any leftover into a throwaway store, then start clean.
+  installProperties();
+  Code.flushUrlFetchCount_();
   installProperties();
   global.UrlFetchApp = {
     fetch: vi.fn(() => ({ getResponseCode: () => 200, getContentText: () => '{}' })),
@@ -64,19 +73,31 @@ describe('fetchMetered_', () => {
     expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(2);
     expect(global.UrlFetchApp.fetch).toHaveBeenCalledWith(
       'https://example.com/a', { muteHttpExceptions: true });
+    // Buffered in memory: no property write until a flush.
+    expect(store[todayKey()]).toBeUndefined();
+    expect(setPropertyCalls).toEqual([]);
+    Code.flushUrlFetchCount_();
     expect(store[todayKey()]).toBe('2');
+    expect(setPropertyCalls).toEqual([todayKey()]);
   });
 
   it('adds to an existing count and tolerates a non-numeric stored value', () => {
     installProperties({ [todayKey()]: '41' });
     Code.fetchMetered_('https://example.com/');
+    Code.flushUrlFetchCount_();
     expect(store[todayKey()]).toBe('42');
     installProperties({ [todayKey()]: 'not-a-number' });
     Code.fetchMetered_('https://example.com/');
+    Code.flushUrlFetchCount_();
     expect(store[todayKey()]).toBe('1');
   });
 
   it('prunes count keys older than the most recent 14 days only', () => {
+    // Pruning runs once per Pacific day per execution; earlier tests
+    // in this file already flushed (and pruned) for the real today,
+    // so run this one as tomorrow's execution.
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(Date.now() + 24 * 60 * 60 * 1000));
     const today = Code.urlFetchPacificDate_(Date.now());
     installProperties({
       [`urlfetch_count_${shiftDate(today, -13)}`]: '3',
@@ -85,11 +106,13 @@ describe('fetchMetered_', () => {
       OTHER_PROPERTY: 'keep-me',
     });
     Code.fetchMetered_('https://example.com/');
+    Code.flushUrlFetchCount_();
     expect(store[`urlfetch_count_${shiftDate(today, -13)}`]).toBe('3');
     expect(store[`urlfetch_count_${shiftDate(today, -14)}`]).toBeUndefined();
     expect(store['urlfetch_count_2020-01-01']).toBeUndefined();
     expect(store.OTHER_PROPERTY).toBe('keep-me');
     expect(store[todayKey()]).toBe('1');
+    vi.useRealTimers();
   });
 
   it('never breaks the fetch when metering fails', () => {
@@ -99,7 +122,48 @@ describe('fetchMetered_', () => {
     expect(Code.fetchMetered_('https://example.com/').getResponseCode()).toBe(200);
     delete global.PropertiesService;
     expect(Code.fetchMetered_('https://example.com/').getResponseCode()).toBe(200);
+    expect(() => Code.flushUrlFetchCount_()).not.toThrow();
     expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('buffered flushing', () => {
+  it('flushes automatically once 50 counts are pending', () => {
+    for (let i = 0; i < 49; i += 1) Code.fetchMetered_('https://example.com/');
+    expect(store[todayKey()]).toBeUndefined();
+    expect(setPropertyCalls).toEqual([]);
+    Code.fetchMetered_('https://example.com/');
+    expect(store[todayKey()]).toBe('50');
+    expect(setPropertyCalls).toEqual([todayKey()]);
+  });
+
+  it('flushes on the next fetch 10+ seconds after the first pending count', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-22T12:00:00Z'));
+      const key = 'urlfetch_count_2026-12-22';
+      Code.fetchMetered_('https://example.com/');
+      vi.advanceTimersByTime(9999);
+      Code.fetchMetered_('https://example.com/');
+      expect(store[key]).toBeUndefined();
+      vi.advanceTimersByTime(1);
+      Code.fetchMetered_('https://example.com/');
+      // The two older counts were flushed; the newest stays buffered.
+      expect(store[key]).toBe('2');
+      Code.flushUrlFetchCount_();
+      expect(store[key]).toBe('3');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('flushes pending counts before stats are read', () => {
+    installProperties({ [todayKey()]: '5' });
+    Code.fetchMetered_('https://example.com/');
+    Code.fetchMetered_('https://example.com/');
+    const today = Code.urlFetchPacificDate_(Date.now());
+    expect(Code.urlFetchStats_()).toEqual({ [today]: 7 });
+    expect(store[todayKey()]).toBe('7');
   });
 });
 
@@ -152,6 +216,15 @@ describe('action=urlfetch_stats', () => {
     const out = Code.doGet({ parameter: { action: 'urlfetch_stats' } });
     const body = JSON.parse(out.text);
     expect(body.ok).toBeUndefined();
+    expect(body.counts).toBeUndefined();
+    expect(body.status).toBe(401);
+  });
+  it('rejects share-token callers (owner-only)', () => {
+    installAuth();
+    const out = Code.doGet({
+      parameter: { action: 'urlfetch_stats', share_token: 'share-token-fixture' },
+    });
+    const body = JSON.parse(out.text);
     expect(body.counts).toBeUndefined();
     expect(body.status).toBe(401);
   });
