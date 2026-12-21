@@ -2986,8 +2986,41 @@ export const collectNumericFixes_ = (values, numericColumns) => {
   return fixes;
 };
 
+// Pure sweep over a daily_nutrition values grid (header row first):
+// rows dated before today (JST) whose completeness cell is blank
+// become '完了', so a forgotten flag cannot drop a finished day out
+// of the completed-only aggregates. Today's row and rows explicitly
+// marked (e.g. '途中（当日分）') are never touched.
+export const collectCompletenessFixes_ = (values, todayKey) => {
+  if (!Array.isArray(values) || values.length < 2) {
+    return [];
+  }
+  const header = values[0];
+  const dateCol = header.indexOf('date');
+  const completenessCol = header.indexOf('completeness');
+  if (dateCol < 0 || completenessCol < 0) {
+    return [];
+  }
+  const fixes = [];
+  for (let r = 1; r < values.length; r += 1) {
+    const cell = values[r][dateCol];
+    const dateKey = cell instanceof Date
+      ? jstDateKey_(cell.getTime())
+      : String(cell || '').slice(0, 10);
+    const completeness = values[r][completenessCol];
+    const blank = completeness === '' || completeness === null
+      || completeness === undefined
+      || (typeof completeness === 'string' && completeness.trim() === '');
+    if (blank && /^\d{4}-\d{2}-\d{2}$/.test(dateKey) && dateKey < todayKey) {
+      fixes.push({ row: r, col: completenessCol, value: '完了' });
+    }
+  }
+  return fixes;
+};
+
 // Trigger entry point: rewrites text-stored numbers across the data
-// sheets. Idempotent; a second run on clean data changes nothing.
+// sheets, and fills blank daily_nutrition completeness flags for
+// past days. Idempotent; a second run on clean data changes nothing.
 function normalizeSheetNumbers() {
   let total = 0;
   Object.keys(NORMALIZE_NUMERIC_COLUMNS_).forEach(name => {
@@ -3000,6 +3033,12 @@ function normalizeSheetNumbers() {
       sheet.getRange(fix.row + 1, fix.col + 1).setValue(fix.value);
       total += 1;
     });
+    if (name === 'daily_nutrition') {
+      collectCompletenessFixes_(values, jstDateKey_(Date.now())).forEach(fix => {
+        sheet.getRange(fix.row + 1, fix.col + 1).setValue(fix.value);
+        total += 1;
+      });
+    }
   });
   return total;
 }
