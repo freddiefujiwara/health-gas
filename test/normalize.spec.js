@@ -44,3 +44,35 @@ describe("collectNumericFixes_", () => {
     ).toEqual([]);
   });
 });
+
+import { collectCompletenessFixes_ } from "../src/Code.js";
+
+describe("collectCompletenessFixes_", () => {
+  const header = ["date", "intake_kcal", "completeness"];
+
+  it("fills blank flags for past days only", () => {
+    const values = [
+      header,
+      ["2026-01-01", 2000, ""],
+      ["2026-01-02", 2100, "途中（当日分）"],
+      ["2026-01-03", 1900, "完了"],
+      ["2026-01-04", 2200, ""],
+      ["2026-01-05", 1800, ""],
+    ];
+    expect(collectCompletenessFixes_(values, "2026-01-05")).toEqual([
+      { row: 1, col: 2, value: "完了" },
+      { row: 4, col: 2, value: "完了" },
+    ]);
+  });
+
+  it("tolerates missing columns, short grids, and bad dates", () => {
+    expect(collectCompletenessFixes_([header], "2026-01-05")).toEqual([]);
+    expect(collectCompletenessFixes_([], "2026-01-05")).toEqual([]);
+    expect(
+      collectCompletenessFixes_([["date"], ["2026-01-01"]], "2026-01-05"),
+    ).toEqual([]);
+    expect(
+      collectCompletenessFixes_([header, ["", 2000, ""]], "2026-01-05"),
+    ).toEqual([]);
+  });
+});
