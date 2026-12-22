@@ -300,4 +300,43 @@ describe('action=urlfetch_stats', () => {
     expect(body.counts).toBeUndefined();
     expect(body.status).toBe(401);
   });
+  it('answers behind the dedicated URLFETCH_STATS_TOKEN only', () => {
+    installAuth();
+    store.URLFETCH_STATS_TOKEN = 'dummy-stats-token';
+    const today = Code.urlFetchPacificDate_(Date.now());
+    const out = Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'dummy-stats-token' },
+    });
+    expect(JSON.parse(out.text)).toEqual({ ok: true, counts: { [today]: 5 } });
+    // No ID-token verification fetch is counted on the token path.
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+    // Wrong (same and different length) and non-string tokens fall
+    // through to the owner-auth gate and are refused.
+    for (const token of ['dummy-stats-tokem', 'wrong', 12345]) {
+      const refused = Code.doGet({
+        parameter: { action: 'urlfetch_stats', token },
+      });
+      const body = JSON.parse(refused.text);
+      expect(body.counts).toBeUndefined();
+      expect(body.status).toBe(401);
+    }
+    // The stats token opens nothing else.
+    const other = Code.doGet({
+      parameter: { action: 'issue_share', token: 'dummy-stats-token' },
+    });
+    expect(JSON.parse(other.text).status).toBe(401);
+    // While the property is unset or empty the token path fails closed.
+    delete store.URLFETCH_STATS_TOKEN;
+    const unset = Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'dummy-stats-token' },
+    });
+    expect(JSON.parse(unset.text).status).toBe(401);
+    store.URLFETCH_STATS_TOKEN = '';
+    for (const token of ['', 'dummy-stats-token']) {
+      const empty = Code.doGet({
+        parameter: { action: 'urlfetch_stats', token },
+      });
+      expect(JSON.parse(empty.text).status).toBe(401);
+    }
+  });
 });

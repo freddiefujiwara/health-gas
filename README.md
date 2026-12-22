@@ -60,6 +60,15 @@ token, or a share token; unauthenticated requests are rejected.
   the `STATUSBOARD_TOKEN` script property and fails closed (while
   unset, or on a token mismatch, the response is only
   `{"ok":false}`); owner/share sessions do not substitute for it.
+- Add `?action=urlfetch_stats&token=<URLFETCH_STATS_TOKEN>` for the
+  UrlFetch daily consumption counts: `{"ok":true,"counts":{...}}`
+  for the most recent 14 days (Pacific-Time days, the quota reset
+  boundary). Gated by the dedicated stats-only
+  `URLFETCH_STATS_TOKEN` script property and fails closed while it
+  is unset or empty; owner authentication (ID token or owner
+  session) also works, share tokens do not, and the stats token
+  opens nothing else. Set the property on each project (staging
+  and production); its value is never committed.
 - Responses are served from a payload cache that a time-driven trigger
   refreshes every 5 minutes.
 

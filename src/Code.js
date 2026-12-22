@@ -37,7 +37,8 @@ const getSpreadsheet = () =>
 // Counts UrlFetchApp calls per Pacific-Time day (the daily UrlFetch
 // quota resets at midnight Pacific Time) in script properties under
 // urlfetch_count_YYYY-MM-DD, keeping the most recent 14 days. Read
-// back via action=urlfetch_stats. Metering is best-effort: a failure
+// back via action=urlfetch_stats (owner authentication, or the
+// dedicated URLFETCH_STATS_TOKEN). Metering is best-effort: a failure
 // here must never break the main flow, and it uses no UrlFetch itself.
 export const URLFETCH_COUNT_PREFIX_ = 'urlfetch_count_';
 
@@ -438,6 +439,26 @@ const requireOwnerAuth_ = e => {
   verifyGoogleIdTokenOrThrow_(extractIdToken_(e));
 };
 
+// The UrlFetch counts also have a dedicated stats-only token
+// (URLFETCH_STATS_TOKEN script property, same pattern as ai-gas):
+// a collector holding only that token can read
+// action=urlfetch_stats without a live owner session / ID token,
+// and the token opens nothing else. It fails closed while the
+// property is unset or empty; owner authentication keeps working
+// as before, and share tokens still do not qualify.
+const urlFetchStatsTokenMatches_ = token => {
+  const expected = getScriptProperty_('URLFETCH_STATS_TOKEN');
+  if (!expected || typeof token !== 'string' ||
+      token.length !== expected.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < expected.length; i += 1) {
+    diff |= token.charCodeAt(i) ^ expected.charCodeAt(i);
+  }
+  return diff === 0;
+};
+
 const getSheet = name => getSpreadsheet().getSheetByName(name);
 
 // Sheets stores a time-only cell (e.g. "08:11" written by the
@@ -821,7 +842,7 @@ function doGetInner_(e) {
   let shareSession = null;
   try {
     if (params.action === 'urlfetch_stats') {
-      requireOwnerAuth_(e);
+      if (!urlFetchStatsTokenMatches_(params.token)) requireOwnerAuth_(e);
       return createJsonOutput({ ok: true, counts: urlFetchStats_() });
     }
     if (params.action === 'exchange_session') {
