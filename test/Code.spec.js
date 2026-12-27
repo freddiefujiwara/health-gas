@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { buildWeeklyReviewItem_, buildWeeklyRss_, doGet, weeklyRssSlot_ } from "../src/Code.js";
 
 // Mockup of Google Apps Script global objects
@@ -36,8 +37,11 @@ global.ContentService = mockContentService;
 global.Utilities = {
   formatDate: vi.fn().mockReturnValue("2026-08-23T00:00:00+09:00"),
   DigestAlgorithm: { SHA_256: "SHA_256" },
+  Charset: { UTF_8: "UTF_8" },
   computeDigest: vi.fn().mockImplementation((algo, str) =>
-    Array.from({ length: 32 }, (_, i) => String(str).charCodeAt(i % String(str).length) % 128)
+    [...createHash("sha256").update(String(str), "utf8").digest()].map((byte) =>
+      byte > 127 ? byte - 256 : byte
+    )
   ),
   getUuid: vi.fn().mockImplementation(
     () => `00000000-0000-4000-8000-${String(++uuidCounter).padStart(12, "0")}`
@@ -46,9 +50,7 @@ global.Utilities = {
 let uuidCounter = 0;
 
 const shareHashOf = (token) =>
-  Array.from({ length: 32 }, (_, i) => token.charCodeAt(i % token.length) % 128)
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+  createHash("sha256").update(String(token), "utf8").digest("hex");
 
 let shareValues = [];
 const mockShareSheet = {
@@ -89,38 +91,78 @@ global.Logger = {
   log: vi.fn(),
 };
 
+
+// A throwaway RSA key stands in for Google's signing key: tests mint
+// real RS256 ID tokens and seed the public half as the JWKS script
+// property, exactly like production after a key fetch. Dummy data only.
+const { publicKey: testPublicKey, privateKey: testPrivateKey } =
+  generateKeyPairSync("rsa", { modulusLength: 2048 });
+const TEST_KID = "test-key-1";
+const TEST_JWK = {
+  ...testPublicKey.export({ format: "jwk" }),
+  kid: TEST_KID,
+  alg: "RS256",
+  use: "sig",
+};
+const TEST_JWKS = JSON.stringify({ keys: [TEST_JWK] });
+const base64Url = (value) =>
+  Buffer.from(
+    typeof value === "string" ? value : JSON.stringify(value),
+    "utf8"
+  ).toString("base64url");
+const makeIdToken = (claims = {}, header = {}) => {
+  const now = Math.floor(Date.now() / 1000);
+  const signingInput = [
+    base64Url({ alg: "RS256", typ: "JWT", kid: TEST_KID, ...header }),
+    base64Url({
+      iss: "https://accounts.google.com",
+      aud: "test-client-id",
+      exp: now + 3600,
+      iat: now,
+      email_verified: "true",
+      email: "owner@example.com",
+      sub: "dummy-subject",
+      ...claims,
+    }),
+  ].join(".");
+  const signature = sign("sha256", Buffer.from(signingInput, "utf8"), testPrivateKey)
+    .toString("base64url");
+  return signingInput + "." + signature;
+};
+
 // Script Properties: authentication is always on, so the allowed account is
 // configured by default and the data tests authenticate with the mocked ID
 // token (see authedEvent below).
 const scriptProperties = {
-  AVAILABLE_GMAILS: "zegenvs@gmail.com",
+  AVAILABLE_GMAILS: "owner@example.com",
   GOOGLE_OAUTH_CLIENT_ID: "test-client-id",
+  GOOGLE_JWKS_JSON: TEST_JWKS,
 };
 global.PropertiesService = {
   getScriptProperties: vi.fn().mockImplementation(() => ({
     getProperty: vi.fn().mockImplementation((key) => scriptProperties[key] ?? null),
+    setProperty: vi.fn().mockImplementation((key, value) => {
+      scriptProperties[key] = value;
+    }),
+    deleteProperty: vi.fn().mockImplementation((key) => {
+      delete scriptProperties[key];
+    }),
   })),
 };
 
-const tokenInfoPayload = {
-  iss: "https://accounts.google.com",
-  aud: "test-client-id",
-  exp: String(Math.floor(Date.now() / 1000) + 3600),
-  email_verified: "true",
-  email: "zegenvs@gmail.com",
-  sub: "1234567890",
-};
+// Sign-in verification is local (known kid), so any UrlFetch in
+// these tests is a JWKS refresh; the default handler refuses, which
+// proves a known-kid sign-in spends no UrlFetch.
 global.UrlFetchApp = {
-  fetch: vi.fn().mockImplementation(() => ({
-    getResponseCode: vi.fn().mockReturnValue(200),
-    getContentText: vi.fn().mockReturnValue(JSON.stringify(tokenInfoPayload)),
-  })),
+  fetch: vi.fn().mockImplementation(() => {
+    throw new Error("UrlFetch must not be called for a known kid");
+  }),
 };
 
 // Event carrying the mocked valid ID token, for tests that exercise the
 // data endpoints rather than the authentication itself.
 const authedEvent = (parameter = {}) => ({
-  parameter: { ...parameter, id_token: "good-token" },
+  parameter: { ...parameter, id_token: makeIdToken() },
 });
 
 describe("doGet", () => {
@@ -307,13 +349,13 @@ describe("doGet authentication", () => {
       delete scriptProperties[key];
     }
     Object.assign(scriptProperties, {
-      AVAILABLE_GMAILS: "zegenvs@gmail.com",
+      AVAILABLE_GMAILS: "owner@example.com",
       GOOGLE_OAUTH_CLIENT_ID: "test-client-id",
+      GOOGLE_JWKS_JSON: TEST_JWKS,
     });
-    global.UrlFetchApp.fetch.mockImplementation(() => ({
-      getResponseCode: vi.fn().mockReturnValue(200),
-      getContentText: vi.fn().mockReturnValue(JSON.stringify(tokenInfoPayload)),
-    }));
+    global.UrlFetchApp.fetch.mockImplementation(() => {
+      throw new Error("UrlFetch must not be called for a known kid");
+    });
   });
 
   const lastJson = () => JSON.parse(mockContentService.setContent.mock.calls.at(-1)[0]);
@@ -323,96 +365,122 @@ describe("doGet authentication", () => {
     expect(lastJson()).toEqual({ status: 401, error: "missing id token" });
   });
 
-  it("accepts a valid ID token for an allowed email", () => {
-    doGet({ parameter: { id_token: "good-token", sheet: "steps" } });
+  it("accepts a valid ID token for an allowed email without UrlFetch", () => {
+    doGet({ parameter: { id_token: makeIdToken(), sheet: "steps" } });
     expect(lastJson()).toEqual([{ date: "2026-08-23", steps: 6148 }]);
-    expect(global.UrlFetchApp.fetch).toHaveBeenCalledWith(
-      "https://oauth2.googleapis.com/tokeninfo?id_token=good-token",
-      { muteHttpExceptions: true }
-    );
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
 
   it("accepts a Bearer token from the Authorization header", () => {
-    doGet({ parameter: { sheet: "steps" }, headers: { Authorization: "Bearer header-token" } });
+    doGet({
+      parameter: { sheet: "steps" },
+      headers: { Authorization: `Bearer ${makeIdToken()}` },
+    });
     expect(lastJson()).toEqual([{ date: "2026-08-23", steps: 6148 }]);
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
 
   it("rejects a token for a non-allowed email with 403", () => {
-    global.UrlFetchApp.fetch.mockImplementation(() => ({
-      getResponseCode: vi.fn().mockReturnValue(200),
-      getContentText: vi.fn().mockReturnValue(
-        JSON.stringify({ ...tokenInfoPayload, email: "other@example.com" })
-      ),
-    }));
-    doGet({ parameter: { id_token: "good-token" } });
+    doGet({ parameter: { id_token: makeIdToken({ email: "other@example.com" }) } });
     expect(lastJson()).toEqual({ status: 403, error: "forbidden email" });
   });
 
-  it("rejects when token verification fails at Google", () => {
+  it("rejects a token with a tampered payload", () => {
+    const [header, , signature] = makeIdToken().split(".");
+    const forged = [
+      header,
+      base64Url({
+        iss: "https://accounts.google.com",
+        aud: "test-client-id",
+        exp: Math.floor(Date.now() / 1000) + 3600,
+        email_verified: true,
+        email: "owner@example.com",
+      }),
+      signature,
+    ].join(".");
+    doGet({ parameter: { id_token: forged } });
+    expect(lastJson()).toEqual({ status: 401, error: "token verification failed" });
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it("fetches and caches the JWKS once for an unknown kid", () => {
+    delete scriptProperties.GOOGLE_JWKS_JSON;
+    const fetched = JSON.stringify({ keys: [{ ...TEST_JWK, kid: "rotated-key" }] });
     global.UrlFetchApp.fetch.mockImplementation(() => ({
-      getResponseCode: vi.fn().mockReturnValue(400),
-      getContentText: vi.fn().mockReturnValue("{}"),
+      getResponseCode: vi.fn().mockReturnValue(200),
+      getContentText: vi.fn().mockReturnValue(fetched),
     }));
-    doGet({ parameter: { id_token: "bad-token" } });
+    const token = makeIdToken({}, { kid: "rotated-key" });
+    doGet({ parameter: { id_token: token, sheet: "steps" } });
+    expect(lastJson()).toEqual([{ date: "2026-08-23", steps: 6148 }]);
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledWith(
+      "https://www.googleapis.com/oauth2/v3/certs",
+      { muteHttpExceptions: true }
+    );
+    expect(scriptProperties.GOOGLE_JWKS_JSON).toBe(fetched);
+    // The cached keys serve the next sign-in locally.
+    doGet({ parameter: { id_token: token, sheet: "steps" } });
+    expect(lastJson()).toEqual([{ date: "2026-08-23", steps: 6148 }]);
+    expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails closed for an unknown kid when the JWKS fetch fails", () => {
+    delete scriptProperties.GOOGLE_JWKS_JSON;
+    doGet({ parameter: { id_token: makeIdToken({}, { kid: "unknown-key" }) } });
     expect(lastJson()).toEqual({ status: 401, error: "token verification failed" });
   });
 
-  const rejectWithPayload = (overrides) => {
-    global.UrlFetchApp.fetch.mockImplementation(() => ({
-      getResponseCode: vi.fn().mockReturnValue(200),
-      getContentText: vi.fn().mockReturnValue(
-        JSON.stringify({ ...tokenInfoPayload, ...overrides })
-      ),
-    }));
-    doGet({ parameter: { id_token: "good-token" } });
+  const rejectWithClaims = (overrides) => {
+    doGet({ parameter: { id_token: makeIdToken(overrides) } });
     return lastJson();
   };
 
   it("rejects a token with an invalid issuer", () => {
-    expect(rejectWithPayload({ iss: "https://example.com" })).toEqual({
+    expect(rejectWithClaims({ iss: "https://example.com" })).toEqual({
       status: 401,
       error: "invalid iss",
     });
   });
 
   it("rejects a token with an invalid audience", () => {
-    expect(rejectWithPayload({ aud: "other-client-id" })).toEqual({
+    expect(rejectWithClaims({ aud: "other-client-id" })).toEqual({
       status: 401,
       error: "invalid aud",
     });
   });
 
   it("rejects an expired token", () => {
-    const past = String(Math.floor(Date.now() / 1000) - 60);
-    expect(rejectWithPayload({ exp: past })).toEqual({
+    const past = Math.floor(Date.now() / 1000) - 3600;
+    expect(rejectWithClaims({ exp: past })).toEqual({
       status: 401,
       error: "token expired",
     });
   });
 
   it("rejects a token without an expiry", () => {
-    expect(rejectWithPayload({ exp: undefined })).toEqual({
+    expect(rejectWithClaims({ exp: undefined })).toEqual({
       status: 401,
       error: "token expired",
     });
   });
 
   it("rejects a token with a non-numeric expiry", () => {
-    expect(rejectWithPayload({ exp: "not-a-number" })).toEqual({
+    expect(rejectWithClaims({ exp: "not-a-number" })).toEqual({
       status: 401,
       error: "token expired",
     });
   });
 
   it("rejects a token whose email is not verified", () => {
-    expect(rejectWithPayload({ email_verified: "false" })).toEqual({
+    expect(rejectWithClaims({ email_verified: "false" })).toEqual({
       status: 401,
       error: "email not verified",
     });
   });
 
   it("rejects a token without an email", () => {
-    expect(rejectWithPayload({ email: "" })).toEqual({
+    expect(rejectWithClaims({ email: "" })).toEqual({
       status: 401,
       error: "missing email",
     });
@@ -420,7 +488,7 @@ describe("doGet authentication", () => {
 
   it("rejects when GOOGLE_OAUTH_CLIENT_ID is not configured", () => {
     delete scriptProperties.GOOGLE_OAUTH_CLIENT_ID;
-    doGet({ parameter: { id_token: "good-token" } });
+    doGet({ parameter: { id_token: makeIdToken() } });
     expect(lastJson()).toEqual({
       status: 401,
       error: "missing GOOGLE_OAUTH_CLIENT_ID",
@@ -432,7 +500,7 @@ describe("doGet authentication", () => {
     const original = global.PropertiesService;
     global.PropertiesService = undefined;
     try {
-      doGet({ parameter: { id_token: "good-token" } });
+      doGet({ parameter: { id_token: makeIdToken() } });
       expect(lastJson()).toEqual({
         status: 401,
         error: "missing GOOGLE_OAUTH_CLIENT_ID",
@@ -446,7 +514,7 @@ describe("doGet authentication", () => {
     const original = global.PropertiesService;
     global.PropertiesService = {};
     try {
-      doGet({ parameter: { id_token: "good-token" } });
+      doGet({ parameter: { id_token: makeIdToken() } });
       expect(lastJson()).toEqual({
         status: 401,
         error: "missing GOOGLE_OAUTH_CLIENT_ID",
@@ -457,17 +525,12 @@ describe("doGet authentication", () => {
   });
 
   it("accepts the bare issuer spelling and a boolean verified flag", () => {
-    global.UrlFetchApp.fetch.mockImplementation(() => ({
-      getResponseCode: vi.fn().mockReturnValue(200),
-      getContentText: vi.fn().mockReturnValue(
-        JSON.stringify({
-          ...tokenInfoPayload,
-          iss: "accounts.google.com",
-          email_verified: true,
-        })
-      ),
-    }));
-    doGet({ parameter: { id_token: "good-token", sheet: "steps" } });
+    doGet({
+      parameter: {
+        id_token: makeIdToken({ iss: "accounts.google.com", email_verified: true }),
+        sheet: "steps",
+      },
+    });
     expect(lastJson()).toEqual([{ date: "2026-08-23", steps: 6148 }]);
   });
 
@@ -500,18 +563,18 @@ describe("doGet share sessions", () => {
       delete scriptProperties[key];
     }
     Object.assign(scriptProperties, {
-      AVAILABLE_GMAILS: "zegenvs@gmail.com",
+      AVAILABLE_GMAILS: "owner@example.com",
       GOOGLE_OAUTH_CLIENT_ID: "test-client-id",
+      GOOGLE_JWKS_JSON: TEST_JWKS,
     });
-    global.UrlFetchApp.fetch.mockImplementation(() => ({
-      getResponseCode: vi.fn().mockReturnValue(200),
-      getContentText: vi.fn().mockReturnValue(JSON.stringify(tokenInfoPayload)),
-    }));
+    global.UrlFetchApp.fetch.mockImplementation(() => {
+      throw new Error("UrlFetch must not be called for a known kid");
+    });
   });
 
   const lastJson = () => JSON.parse(mockContentService.setContent.mock.calls.at(-1)[0]);
   const issueToken = () => {
-    doGet({ parameter: { action: "issue_share", id_token: "good-token" } });
+    doGet({ parameter: { action: "issue_share", id_token: makeIdToken() } });
     return lastJson().share_token;
   };
 
@@ -522,7 +585,7 @@ describe("doGet share sessions", () => {
 
   it("issues a 30-day share session and stores only its hash", () => {
     const before = Date.now();
-    doGet({ parameter: { action: "issue_share", id_token: "good-token" } });
+    doGet({ parameter: { action: "issue_share", id_token: makeIdToken() } });
     const result = lastJson();
     expect(result.ttl_seconds).toBe(30 * 24 * 60 * 60);
     expect(result.share_token).toMatch(/^[0-9a-f]{64}$/);
@@ -544,7 +607,7 @@ describe("doGet share sessions", () => {
     mockSpreadsheet.getSheetByName.mockImplementation((name) =>
       name === "share_sessions" ? (shareSheetExists ? mockShareSheet : null) : mockSheet
     );
-    doGet({ parameter: { action: "issue_share", id_token: "good-token" } });
+    doGet({ parameter: { action: "issue_share", id_token: makeIdToken() } });
     expect(mockSpreadsheet.insertSheet).toHaveBeenCalledWith("share_sessions");
     expect(shareValues[0]).toEqual(SHARE_HEADERS);
     expect(shareValues).toHaveLength(2);
@@ -623,7 +686,7 @@ describe("doGet share sessions", () => {
 
   it("revokes the active session via the revoke action", () => {
     const token = issueToken();
-    doGet({ parameter: { action: "revoke_share", id_token: "good-token" } });
+    doGet({ parameter: { action: "revoke_share", id_token: makeIdToken() } });
     expect(lastJson()).toEqual({ revoked: true });
     doGet({ parameter: { share_token: token } });
     expect(lastJson()).toEqual({ status: 401, error: "share session expired or invalid" });
@@ -671,18 +734,18 @@ describe("doGet owner sessions", () => {
       delete scriptProperties[key];
     }
     Object.assign(scriptProperties, {
-      AVAILABLE_GMAILS: "zegenvs@gmail.com",
+      AVAILABLE_GMAILS: "owner@example.com",
       GOOGLE_OAUTH_CLIENT_ID: "test-client-id",
+      GOOGLE_JWKS_JSON: TEST_JWKS,
     });
-    global.UrlFetchApp.fetch.mockImplementation(() => ({
-      getResponseCode: vi.fn().mockReturnValue(200),
-      getContentText: vi.fn().mockReturnValue(JSON.stringify(tokenInfoPayload)),
-    }));
+    global.UrlFetchApp.fetch.mockImplementation(() => {
+      throw new Error("UrlFetch must not be called for a known kid");
+    });
   });
 
   const lastJson = () => JSON.parse(mockContentService.setContent.mock.calls.at(-1)[0]);
   const exchange = () => {
-    doGet({ parameter: { action: "exchange_session", id_token: "good-token" } });
+    doGet({ parameter: { action: "exchange_session", id_token: makeIdToken() } });
     return lastJson().session_token;
   };
 

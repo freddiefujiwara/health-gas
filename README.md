@@ -35,6 +35,12 @@ JSON object keyed by sheet name. The first row of each sheet is used as the keys
 
 Every request requires a verified Google ID token, an owner session
 token, or a share token; unauthenticated requests are rejected.
+ID tokens are verified locally (RS256) against Google's public keys:
+the `GOOGLE_JWKS_JSON` script property cache first, then an embedded
+key snapshot, so sign-in spends no UrlFetch and keeps working while
+the UrlFetch quota is exhausted. Only an unknown `kid` (key rotation)
+fetches the current JWKS once and caches it in `GOOGLE_JWKS_JSON`;
+if that fetch fails, verification fails closed.
 
 - Add `?scope=activity` for the smaller activity-only payload (activity,
   sleep, and work/home hours sheets).
