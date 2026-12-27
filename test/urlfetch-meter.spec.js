@@ -1,9 +1,49 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import * as Code from '../src/Code.js';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 
 // UrlFetch consumption metering: daily counts in script properties
 // under urlfetch_count_YYYY-MM-DD (Pacific Time), read back through
 // action=urlfetch_stats.
+
+
+// A throwaway RSA key stands in for Google's signing key: tests mint
+// real RS256 ID tokens and seed the public half as the JWKS script
+// property, exactly like production after a key fetch. Dummy data only.
+const { publicKey: testPublicKey, privateKey: testPrivateKey } =
+  generateKeyPairSync('rsa', { modulusLength: 2048 });
+const TEST_KID = 'test-key-1';
+const TEST_JWK = {
+  ...testPublicKey.export({ format: 'jwk' }),
+  kid: TEST_KID,
+  alg: 'RS256',
+  use: 'sig',
+};
+const TEST_JWKS = JSON.stringify({ keys: [TEST_JWK] });
+const base64Url = (value) =>
+  Buffer.from(
+    typeof value === 'string' ? value : JSON.stringify(value),
+    'utf8'
+  ).toString('base64url');
+const makeIdToken = (claims = {}, header = {}) => {
+  const now = Math.floor(Date.now() / 1000);
+  const signingInput = [
+    base64Url({ alg: 'RS256', typ: 'JWT', kid: TEST_KID, ...header }),
+    base64Url({
+      iss: 'https://accounts.google.com',
+      aud: 'client-id',
+      exp: now + 3600,
+      iat: now,
+      email_verified: 'true',
+      email: 'owner@example.com',
+      sub: 'dummy-subject',
+      ...claims,
+    }),
+  ].join('.');
+  const signature = sign('sha256', Buffer.from(signingInput, 'utf8'), testPrivateKey)
+    .toString('base64url');
+  return signingInput + '.' + signature;
+};
 
 let store;
 let setPropertyCalls;
@@ -40,6 +80,12 @@ beforeEach(() => {
   global.UrlFetchApp = {
     fetch: vi.fn(() => ({ getResponseCode: () => 200, getContentText: () => '{}' })),
     fetchAll: vi.fn((requests) => requests.map(() => ({ getResponseCode: () => 200 }))),
+  };
+  global.Utilities = {
+    DigestAlgorithm: { SHA_256: 'SHA_256' },
+    Charset: { UTF_8: 'UTF_8' },
+    computeDigest: (algo, str) =>
+      [...createHash('sha256').update(String(str), 'utf8').digest()],
   };
   global.ContentService = {
     MimeType: { JSON: 'JSON', JAVASCRIPT: 'JAVASCRIPT' },
@@ -261,26 +307,22 @@ describe('action=urlfetch_stats', () => {
     installProperties({
       AVAILABLE_GMAILS: 'owner@example.com',
       GOOGLE_OAUTH_CLIENT_ID: 'client-id',
+      GOOGLE_JWKS_JSON: TEST_JWKS,
       [todayKey()]: '5',
     });
-    global.UrlFetchApp.fetch = vi.fn(() => ({
-      getResponseCode: () => 200,
-      getContentText: () => JSON.stringify({
-        iss: 'https://accounts.google.com',
-        aud: 'client-id',
-        exp: String(Math.floor(Date.now() / 1000) + 3600),
-        email_verified: 'true',
-        email: 'owner@example.com',
-        sub: 'sub-id',
-      }),
-    }));
+    global.UrlFetchApp.fetch = vi.fn(() => {
+      throw new Error('UrlFetch must not be called for a known kid');
+    });
   };
 
-  it('answers for the owner (the ID-token check fetch itself is counted)', () => {
+  it('answers for the owner (local ID-token verification spends no UrlFetch)', () => {
     installAuth();
     const today = Code.urlFetchPacificDate_(Date.now());
-    const out = Code.doGet({ parameter: { action: 'urlfetch_stats', id_token: 'good-token' } });
-    expect(JSON.parse(out.text)).toEqual({ ok: true, counts: { [today]: 6 } });
+    const out = Code.doGet({
+      parameter: { action: 'urlfetch_stats', id_token: makeIdToken() },
+    });
+    expect(JSON.parse(out.text)).toEqual({ ok: true, counts: { [today]: 5 } });
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
 
   it('rejects unauthenticated callers', () => {

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { buildWeeklyReviewItem_, buildWeeklyRss_, doGet } from "../src/Code.js";
 
 // Abnormal-case tests: the "input from outside" for health-gas is the
@@ -32,7 +33,10 @@ global.ContentService = {
 global.Utilities = {
   formatDate: vi.fn().mockReturnValue("2026-08-23T00:00:00+09:00"),
   DigestAlgorithm: { SHA_256: "SHA_256" },
-  computeDigest: vi.fn().mockImplementation(() => Array.from({ length: 32 }, () => 0)),
+  Charset: { UTF_8: "UTF_8" },
+  computeDigest: vi.fn().mockImplementation((algo, str) =>
+    [...createHash("sha256").update(String(str), "utf8").digest()]
+  ),
   getUuid: vi.fn().mockReturnValue("00000000-0000-4000-8000-000000000000"),
 };
 global.CacheService = {
@@ -51,42 +55,75 @@ global.CacheService = {
   })),
 };
 global.Logger = { log: vi.fn() };
+
+// A throwaway RSA key stands in for Google's signing key: tests mint
+// real RS256 ID tokens and seed the public half as the JWKS script
+// property, exactly like production after a key fetch. Dummy data only.
+const { publicKey: testPublicKey, privateKey: testPrivateKey } =
+  generateKeyPairSync("rsa", { modulusLength: 2048 });
+const TEST_KID = "test-key-1";
+const TEST_JWK = {
+  ...testPublicKey.export({ format: "jwk" }),
+  kid: TEST_KID,
+  alg: "RS256",
+  use: "sig",
+};
+const TEST_JWKS = JSON.stringify({ keys: [TEST_JWK] });
+const base64Url = (value) =>
+  Buffer.from(
+    typeof value === "string" ? value : JSON.stringify(value),
+    "utf8"
+  ).toString("base64url");
+const makeIdToken = (claims = {}, header = {}) => {
+  const now = Math.floor(Date.now() / 1000);
+  const signingInput = [
+    base64Url({ alg: "RS256", typ: "JWT", kid: TEST_KID, ...header }),
+    base64Url({
+      iss: "https://accounts.google.com",
+      aud: "test-client-id",
+      exp: now + 3600,
+      iat: now,
+      email_verified: "true",
+      email: "owner@example.com",
+      sub: "dummy-subject",
+      ...claims,
+    }),
+  ].join(".");
+  const signature = sign("sha256", Buffer.from(signingInput, "utf8"), testPrivateKey)
+    .toString("base64url");
+  return signingInput + "." + signature;
+};
+
 const scriptProperties = {
   AVAILABLE_GMAILS: "owner@example.com",
   GOOGLE_OAUTH_CLIENT_ID: "test-client-id",
+  GOOGLE_JWKS_JSON: TEST_JWKS,
 };
 global.PropertiesService = {
   getScriptProperties: vi.fn().mockImplementation(() => ({
     getProperty: vi.fn().mockImplementation((key) => scriptProperties[key] ?? null),
+    setProperty: vi.fn().mockImplementation((key, value) => {
+      scriptProperties[key] = value;
+    }),
   })),
 };
 global.UrlFetchApp = {
-  fetch: vi.fn().mockImplementation(() => ({
-    getResponseCode: vi.fn().mockReturnValue(200),
-    getContentText: vi.fn().mockReturnValue(
-      JSON.stringify({
-        iss: "https://accounts.google.com",
-        aud: "test-client-id",
-        exp: String(Math.floor(Date.now() / 1000) + 3600),
-        email_verified: "true",
-        email: "owner@example.com",
-        sub: "1",
-      }),
-    ),
-  })),
+  fetch: vi.fn().mockImplementation(() => {
+    throw new Error("UrlFetch must not be called for a known kid");
+  }),
 };
 
 const DAILY_HEADERS = ["date", "intake_kcal", "expenditure_kcal", "balance_kcal", "completeness"];
 const periodSummaries = (rows) => {
   cacheStore.clear();
   sheetValues = [DAILY_HEADERS, ...rows];
-  doGet({ parameter: { sheet: "period_summaries", id_token: "good" } });
+  doGet({ parameter: { sheet: "period_summaries", id_token: makeIdToken() } });
   return JSON.parse(global.ContentService.setContent.mock.calls.at(-1)[0]);
 };
 const sheetRows = (headers, rows) => {
   cacheStore.clear();
   sheetValues = [headers, ...rows];
-  doGet({ parameter: { sheet: "steps", id_token: "good" } });
+  doGet({ parameter: { sheet: "steps", id_token: makeIdToken() } });
   return JSON.parse(global.ContentService.setContent.mock.calls.at(-1)[0]);
 };
 
