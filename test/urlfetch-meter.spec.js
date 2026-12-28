@@ -184,7 +184,7 @@ describe('buffered flushing', () => {
     expect(setPropertyCalls).toEqual([todayKey()]);
   });
 
-  it('flushes 10+ seconds after the first pending count only once 20 are pending', () => {
+  it('flush minimum is 1: flushes 10+ seconds after the first pending count', () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(new Date('2026-12-22T12:00:00Z'));
@@ -194,16 +194,13 @@ describe('buffered flushing', () => {
       Code.fetchMetered_('https://example.com/');
       expect(store[key]).toBeUndefined();
       vi.advanceTimersByTime(1);
-      // 10+ seconds elapsed but only 2 pending (< 20): no flush.
+      // Flush minimum is 1 (2026-12-28): the 2 pending counts
+      // flush once 10+ seconds have elapsed.
       Code.fetchMetered_('https://example.com/');
-      expect(store[key]).toBeUndefined();
-      expect(setPropertyCalls).toEqual([]);
+      expect(store[key]).toBe('2');
       for (let i = 0; i < 17; i += 1) Code.fetchMetered_('https://example.com/');
-      expect(store[key]).toBeUndefined();
-      // Now 20 are pending and 10+ seconds have elapsed: the next
-      // fetch flushes the 20; the newest count stays buffered.
       Code.fetchMetered_('https://example.com/');
-      expect(store[key]).toBe('20');
+      expect(store[key]).toBe('2');
       Code.flushUrlFetchCount_();
       expect(store[key]).toBe('21');
     } finally {
@@ -211,19 +208,17 @@ describe('buffered flushing', () => {
     }
   });
 
-  it('discards fewer than 20 pending at entry exit, flushes at 20', () => {
-    for (let i = 0; i < 19; i += 1) Code.fetchMetered_('https://example.com/');
+  it('exit flush writes even a single pending count', () => {
     Code.flushUrlFetchCountAtExit_();
-    // No property read/write for a small execution, and the counts
-    // are discarded rather than kept for a later flush.
     expect(store[todayKey()]).toBeUndefined();
     expect(setPropertyCalls).toEqual([]);
-    Code.flushUrlFetchCount_();
-    expect(store[todayKey()]).toBeUndefined();
-    for (let i = 0; i < 20; i += 1) Code.fetchMetered_('https://example.com/');
+    Code.fetchMetered_('https://example.com/');
+    Code.flushUrlFetchCountAtExit_();
+    expect(store[todayKey()]).toBe('1');
+    for (let i = 0; i < 19; i += 1) Code.fetchMetered_('https://example.com/');
     Code.flushUrlFetchCountAtExit_();
     expect(store[todayKey()]).toBe('20');
-    expect(setPropertyCalls).toEqual([todayKey()]);
+    expect(setPropertyCalls).toEqual([todayKey(), todayKey()]);
   });
 
   it('flushes under the script lock and discards counts when it cannot be obtained', () => {
